@@ -3,7 +3,6 @@ import os
 from datetime import datetime, timedelta
 import requests
 from dotenv import load_dotenv
-## Startad 20:40
 
 load_dotenv()
 
@@ -14,6 +13,9 @@ CALENDAR_ID = os.getenv("CALENDAR_ID")
 PRISOMRADE = "SE2"
 ANTAL_LADD_KVARTAR = 8  # Totalt antal laddkvartar per dygn
 
+# Entity ID för din Ferroamp SOC-sensor
+SOC_SENSOR_ID = "sensor.ferroamp_energy_hub_state_of_charge"
+
 HEADERS = {
     "Authorization": f"Bearer {HA_TOKEN}",
     "Content-Type": "application/json",
@@ -23,7 +25,6 @@ HEADERS = {
 def hamta_priser_for_datum(datum):
     aar = datum.strftime("%Y")
     manad_dag = datum.strftime("%m-%d")
-    # https://www.elprisetjustnu.se/api/v1/prices/2026/11-11_SE2.json
     url = f"https://elprisetjustnu.se/api/v1/prices/{aar}/{manad_dag}_{PRISOMRADE}.json"
 
     try:
@@ -35,11 +36,36 @@ def hamta_priser_for_datum(datum):
     return None
 
 
+def hamta_batteri_soc():
+    """Hämtar aktuellt SOC-värde från Home Assistant"""
+    url = f"{HA_URL}/api/states/{SOC_SENSOR_ID}"
+    try:
+        res = requests.get(url, headers=HEADERS)
+        if res.status_code == 200:
+            data = res.json()
+            # Tillståndet (state) returneras alltid som en sträng i HA, gör om till float
+            soc = float(data["state"])
+            print(f"🔋 Aktuell batteriladdning (SOC): {soc}%")
+            return soc
+        else:
+            print(
+                f"⚠️ Kunde inte hämta SOC. HA svarade med statuskod: {res.status_code}"
+            )
+    except Exception as e:
+        print(f"⚠️ Nätverksfel vid hämtning av SOC: {e}")
+
+    # Fallback: Om HA är nere eller sensorn krånglar, returnera 50% så vi inte kraschar skriptet
+    return 50.0
+
+
 def optimera_och_skriv_till_ha():
     idag = datetime.now().date()
     i_morgon = idag + timedelta(days=1)
 
-    # 1. Hämta all tillgänglig prisdata för att kunna räkna ut medel och laddtider
+    # 1. Hämta SOC från Home Assistant
+    nuvarande_soc = hamta_batteri_soc()
+
+    # 2. Hämta all tillgänglig prisdata
     pris_data = hamta_priser_for_datum(idag)
     morgondagens_data = hamta_priser_for_datum(i_morgon)
 
@@ -49,7 +75,7 @@ def optimera_och_skriv_till_ha():
         print("Ingen prisdata tillgänglig alls.")
         return
 
-    # 2. Hitta globala laddtider och medelpris baserat på ALL tillgänglig data
+    # 3. Hitta globala laddtider och medelpris
     sorterade_kvartar = sorted(pris_data, key=lambda x: x["SEK_per_kWh"])
     billigaste_kvartar = sorterade_kvartar[:ANTAL_LADD_KVARTAR]
     ladd_tider = [kvart["time_start"] for kvart in billigaste_kvartar]
@@ -58,7 +84,7 @@ def optimera_och_skriv_till_ha():
         pris_data
     )
 
-    # 3. Definiera det SMALA planeringsfönstret (30 min framåt, 60 minuter långt = exakt 4 kvartar)
+    # 4. Definiera det smala planeringsfönstret (nästa timme med 30 min framförhållning)
     nu = datetime.now()
     planering_start = nu + timedelta(minutes=30)
     planering_slut = planering_start + timedelta(minutes=60)
@@ -67,35 +93,46 @@ def optimera_och_skriv_till_ha():
         f"Planerar exakt 4 kvartar mellan: {planering_start.strftime('%H:%M')} och {planering_slut.strftime('%H:%M')}"
     )
 
-    # 4. Loopa och skicka ENDAST de 4 kvartar som matchar fönstret
+    # 5. Loopa och skicka endast de 4 kvartar som matchar fönstret
     for kvart in pris_data:
         kvart_start_dt = datetime.fromisoformat(kvart["time_start"])
         kvart_start_naive = kvart_start_dt.replace(tzinfo=None)
 
-        # Kontrollera om denna specifika kvart faller inom nästa timme (med 30 min fördröjning)
         if planering_start <= kvart_start_naive < planering_slut:
             pris_just_nu = kvart["SEK_per_kWh"]
             kvart_slut_dt = kvart_start_dt + timedelta(minutes=15)
 
-            # --- FERROAMP STRATEGI & VARMVATTEN ---
-            if kvart["time_start"] in ladd_tider:
-                # LADDNING
+            # --- FERROAMP STRATEGI & SOC-KONTROLL ---
+            # Om det är en billig kvart, men batteriet redan är fullt (t.ex. >= 98%)
+            if kvart["time_start"] in ladd_tider and nuvarande_soc >= 98.0:
+                # Ändra till "UTJÄMNA" istället för att försöka pressa in mer ström
+                beskrivning_json = {
+                    "UseBatteryAbove": 12000,
+                    "ChargeBatteryBelow": 0,
+                    "Hot water mode": "LUXURY",  # Varmvattnet kan fortfarande få lyxvärme!
+                }
+                summary = "🛑 FerroAmp: FULLT (Kör på nät)"
+
+            # Standard laddning om priset är rätt och batteriet inte är fullt
+            elif kvart["time_start"] in ladd_tider:
                 beskrivning_json = {
                     "UseBatteryAbove": 12000,
                     "ChargeBatteryBelow": 12000,
                     "Hot water mode": "LUXURY",
                 }
                 summary = "⚡ FerroAmp: LADDA"
+
+            # Billig kvart men inte topp-8 -> Kör huset på nätet och spara batteriet
             elif pris_just_nu < medel_pris:
-                # BILLIGT (Men inte laddning) -> Stoppa urladdning, kör på nätet
                 beskrivning_json = {
                     "UseBatteryAbove": 12000,
                     "ChargeBatteryBelow": 0,
                     "Hot water mode": "NORMAL",
                 }
                 summary = "🛑 FerroAmp: UTJÄMNA (Nät)"
+
+            # Dyr kvart -> Kör huset på batteriet!
             else:
-                # DYRT -> Kör huset på batteriet!
                 beskrivning_json = {
                     "UseBatteryAbove": 0,
                     "ChargeBatteryBelow": 0,
@@ -103,7 +140,7 @@ def optimera_och_skriv_till_ha():
                 }
                 summary = "🔋 FerroAmp: DRIFT (Batteri)"
 
-            # Skicka till HA
+            # Skicka till HA Kalender
             ha_payload = {
                 "entity_id": CALENDAR_ID,
                 "summary": summary,
@@ -125,8 +162,10 @@ def optimera_och_skriv_till_ha():
                         f"❌ Misslyckades för {kvart_start_dt.strftime('%H:%M')}: {res.text}"
                     )
             except Exception as e:
-                print(f"Nätverksfel: {e}")
+                print(f"Nätverksfel vid kalenderskrivning: {e}")
 
 
 if __name__ == "__main__":
     optimera_och_skriv_till_ha()
+
+
