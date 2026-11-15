@@ -10,10 +10,12 @@ load_dotenv()
 HA_URL = os.getenv("HA_URL")
 HA_TOKEN = os.getenv("HA_TOKEN")
 CALENDAR_ID = os.getenv("CALENDAR_ID")
-PRISOMRADE = "SE2"
-ANTAL_LADD_KVARTAR = 8  # Totalt antal laddkvartar per dygn
 
-# Entity ID för din Ferroamp SOC-sensor
+PRISOMRADE = "SE2"
+
+ANTAL_LADD_KVARTAR = 8       # Antal billigaste kvartar per dygn
+ANTAL_KVARTAR_I_KALENDER = 16 # Antal kommande kvartar som skrivs till kalendern
+
 SOC_SENSOR_ID = "sensor.ferroamp_energy_hub_state_of_charge"
 
 HEADERS = {
@@ -84,16 +86,21 @@ def optimera_och_skriv_till_ha():
         pris_data
     )
 
-    # 4. Definiera det smala planeringsfönstret (nästa timme med 30 min framförhållning)
+    # 4. Definiera planeringsfönstret
+    # Startar 30 minuter framåt och omfattar valt antal kvartar.
     nu = datetime.now()
     planering_start = nu + timedelta(minutes=30)
-    planering_slut = planering_start + timedelta(minutes=60)
-
-    print(
-        f"Planerar exakt 4 kvartar mellan: {planering_start.strftime('%H:%M')} och {planering_slut.strftime('%H:%M')}"
+    planering_slut = planering_start + timedelta(
+        minutes=15 * ANTAL_KVARTAR_I_KALENDER
     )
 
-    # 5. Loopa och skicka endast de 4 kvartar som matchar fönstret
+    print(
+        f"Planerar {ANTAL_KVARTAR_I_KALENDER} kvartar mellan: "
+        f"{planering_start.strftime('%H:%M')} och "
+        f"{planering_slut.strftime('%H:%M')}"
+    )
+
+    # 5. Loopa och skicka endast kvartar som matchar planeringsfönstret
     for kvart in pris_data:
         kvart_start_dt = datetime.fromisoformat(kvart["time_start"])
         kvart_start_naive = kvart_start_dt.replace(tzinfo=None)
