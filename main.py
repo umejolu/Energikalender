@@ -10,12 +10,9 @@ load_dotenv()
 HA_URL = os.getenv("HA_URL")
 HA_TOKEN = os.getenv("HA_TOKEN")
 CALENDAR_ID = os.getenv("CALENDAR_ID")
-
 PRISOMRADE = "SE2"
-
-ANTAL_LADD_KVARTAR = 8       # Antal billigaste kvartar per dygn
-ANTAL_KVARTAR_I_KALENDER = 16 # Antal kommande kvartar som skrivs till kalendern
-
+ANTAL_LADD_KVARTAR = 8  # Antal billigaste kvartar per dygn
+ANTAL_KVARTAR_I_KALENDER = 12  # Antal kommande kvartar som skrivs till kalendern
 SOC_SENSOR_ID = "sensor.ferroamp_energy_hub_state_of_charge"
 
 HEADERS = {
@@ -28,7 +25,6 @@ def hamta_priser_for_datum(datum):
     aar = datum.strftime("%Y")
     manad_dag = datum.strftime("%m-%d")
     url = f"https://elprisetjustnu.se/api/v1/prices/{aar}/{manad_dag}_{PRISOMRADE}.json"
-
     try:
         res = requests.get(url)
         if res.status_code == 200:
@@ -112,13 +108,12 @@ def optimera_och_skriv_till_ha():
             # --- FERROAMP STRATEGI & SOC-KONTROLL ---
             # Om det är en billig kvart, men batteriet redan är fullt (t.ex. >= 98%)
             if kvart["time_start"] in ladd_tider and nuvarande_soc >= 98.0:
-                # Ändra till "UTJÄMNA" istället för att försöka pressa in mer ström
                 beskrivning_json = {
                     "UseBatteryAbove": 12000,
                     "ChargeBatteryBelow": 0,
-                    "Hot water mode": "LUXURY",  # Varmvattnet kan fortfarande få lyxvärme!
+                    "Hot water mode": "LUXURY",
                 }
-                summary = "🛑 FerroAmp: FULLT (Kör på nät)"
+                summary = f"🛑 FULLT (Kör på nät) - {pris_just_nu:.2f} kr/kWh"
 
             # Standard laddning om priset är rätt och batteriet inte är fullt
             elif kvart["time_start"] in ladd_tider:
@@ -127,16 +122,16 @@ def optimera_och_skriv_till_ha():
                     "ChargeBatteryBelow": 12000,
                     "Hot water mode": "LUXURY",
                 }
-                summary = "⚡ FerroAmp: LADDA"
+                summary = f"⚡ LADDA - {pris_just_nu:.2f} kr/kWh"
 
-            # Billig kvart men inte topp-8 -> Kör huset på nätet och spara batteriet
+            # Billig kvart men inte topp-6 -> Kör huset på nätet och spara batteriet
             elif pris_just_nu < medel_pris:
                 beskrivning_json = {
-                    "UseBatteryAbove": 12000,
+                    "UseBatteryAbove": 3000,
                     "ChargeBatteryBelow": 0,
                     "Hot water mode": "NORMAL",
                 }
-                summary = "🛑 FerroAmp: UTJÄMNA (Nät)"
+                summary = f"🛑 Kapa över 3 kW - {pris_just_nu:.2f} kr/kWh"
 
             # Dyr kvart -> Kör huset på batteriet!
             else:
@@ -145,7 +140,7 @@ def optimera_och_skriv_till_ha():
                     "ChargeBatteryBelow": 0,
                     "Hot water mode": "ECONOMY",
                 }
-                summary = "🔋 FerroAmp: DRIFT (Batteri)"
+                summary = f"🔋 DRIFT (Batteri) - {pris_just_nu:.2f} kr/kWh"
 
             # Skicka till HA Kalender
             ha_payload = {
@@ -157,7 +152,6 @@ def optimera_och_skriv_till_ha():
             }
 
             api_url = f"{HA_URL}/api/services/calendar/create_event"
-
             try:
                 res = requests.post(api_url, headers=HEADERS, json=ha_payload)
                 if res.status_code == 200:
@@ -174,5 +168,3 @@ def optimera_och_skriv_till_ha():
 
 if __name__ == "__main__":
     optimera_och_skriv_till_ha()
-
-
