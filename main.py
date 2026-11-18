@@ -11,8 +11,8 @@ HA_URL = os.getenv("HA_URL")
 HA_TOKEN = os.getenv("HA_TOKEN")
 CALENDAR_ID = os.getenv("CALENDAR_ID")
 PRISOMRADE = "SE2"
-ANTAL_LADD_KVARTAR = 8  # Antal billigaste kvartar per dygn
-ANTAL_KVARTAR_I_KALENDER = 12  # Antal kommande kvartar som skrivs till kalendern
+ANTAL_LADD_KVARTAR = 10  # Antal billigaste kvartar per dygn
+ANTAL_KVARTAR_I_KALENDER = 16  # Antal kommande kvartar som skrivs till kalendern
 SOC_SENSOR_ID = "sensor.ferroamp_energy_hub_state_of_charge"
 
 HEADERS = {
