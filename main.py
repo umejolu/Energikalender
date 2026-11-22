@@ -3,6 +3,7 @@ import os
 import math
 from datetime import datetime, timedelta
 import requests
+import websocket
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -21,13 +22,130 @@ ANVANDBAR_ENERGIRANG_KWH = 18.0
 MIN_SOC = 10.0
 MAX_SOC = 100.0
 LADD_EFFEKT_KW = 12.0
+LAG_EFFEKT_LADD_KW = 6.0
 BASLAST_KW = 0.5
-DRY_RUN = False
+DRY_RUN = False  # Sätt till False för att skriva till HA Kalender
 
 HEADERS = {
     "Authorization": f"Bearer {HA_TOKEN}",
     "Content-Type": "application/json",
 }
+
+
+def ar_handel_skapad_av_skriptet(event):
+    """Kontrollerar om en kalenderhändelse har skapats av detta skript."""
+    summary = event.get("summary", "")
+    if summary.startswith(("⚡ LADDA ", "🛑 Kapa ", "🔋 DRIFT ")):
+        return True
+
+    description = event.get("description")
+    if not isinstance(description, str):
+        return False
+    try:
+        beskrivning = json.loads(description)
+    except (json.JSONDecodeError, TypeError):
+        return False
+    return (
+        isinstance(beskrivning, dict)
+        and beskrivning.get("Source") == "Energikalender"
+    )
+
+
+def radera_skapade_kalenderhandelser(planering_start, planering_slut):
+    """Raderar tidigare skripthändelser i planeringsfönstret."""
+    kalender_url = f"{HA_URL}/api/calendars/{CALENDAR_ID}"
+    try:
+        res = requests.get(
+            kalender_url,
+            headers=HEADERS,
+            params={
+                "start": planering_start.isoformat(),
+                "end": planering_slut.isoformat(),
+            },
+        )
+        if res.status_code != 200:
+            print(
+                "❌ Kunde inte hämta befintliga kalenderhändelser "
+                f"({res.status_code}): {res.text}"
+            )
+            return
+        befintliga_handelser = res.json()
+    except (requests.RequestException, ValueError) as e:
+        print(f"Nätverksfel vid hämtning av kalenderhändelser: {e}")
+        return
+
+    skript_handelser = []
+    for event in befintliga_handelser:
+        if ar_handel_skapad_av_skriptet(event):
+            uid = event.get("uid") or event.get("event_id")
+            if uid:
+                skript_handelser.append((event, uid))
+            else:
+                print(
+                    f"⚠️ Kunde inte radera "
+                    f"'{event.get('summary', 'Okänd händelse')}': "
+                    "händelse-ID saknas"
+                )
+
+    if not skript_handelser:
+        print("🗑 Raderade 0 tidigare skripthändelser.")
+        return
+
+    websocket_url = HA_URL.replace("https://", "wss://", 1).replace(
+        "http://", "ws://", 1
+    )
+    websocket_url = f"{websocket_url.rstrip('/')}/api/websocket"
+    ws = None
+    try:
+        ws = websocket.create_connection(websocket_url, timeout=10)
+        auth_required = json.loads(ws.recv())
+        if (
+            not isinstance(auth_required, dict)
+            or auth_required.get("type") != "auth_required"
+        ):
+            print(f"❌ Oväntat svar från Home Assistant: {auth_required}")
+            return
+
+        ws.send(json.dumps({"type": "auth", "access_token": HA_TOKEN}))
+        auth_result = json.loads(ws.recv())
+        if not isinstance(auth_result, dict) or auth_result.get("type") != "auth_ok":
+            print(f"❌ Home Assistant WebSocket-autentisering misslyckades: {auth_result}")
+            return
+
+        raderade = 0
+        for request_id, (event, uid) in enumerate(skript_handelser, start=1):
+            ws.send(
+                json.dumps(
+                    {
+                        "id": request_id,
+                        "type": "calendar/event/delete",
+                        "entity_id": CALENDAR_ID,
+                        "uid": uid,
+                    }
+                )
+            )
+            while True:
+                result = json.loads(ws.recv())
+                if isinstance(result, dict) and result.get("id") == request_id:
+                    break
+
+            if result.get("type") == "result" and result.get("success") is True:
+                raderade += 1
+                print(f"🗑 Raderat tidigare händelse: {event.get('summary', '')}")
+            else:
+                fel = result.get("error", {})
+                print(
+                    f"❌ Kunde inte radera '{event.get('summary', 'Okänd händelse')}': "
+                    f"{fel.get('message', result)}"
+                )
+
+        print(f"🗑 Raderade {raderade} tidigare skripthändelser.")
+    except (websocket.WebSocketException, OSError, ValueError, TypeError) as e:
+        print(f"❌ Fel vid kalenderborttagning via WebSocket: {e}")
+    finally:
+        if ws is not None:
+            ws.close()
+
 
 def hamta_priser_for_datum(datum):
     aar = datum.strftime("%Y")
@@ -117,6 +235,67 @@ def energibehov_och_laddkvartar(nuvarande_soc, dygnsmedel_nibe_kw):
 
     return aktuell_energi, behov_kwh, netto_laddeffekt_kw, laddkvartar
 
+
+def planera_lag_effekt_laddning(
+    planerade_kvartar,
+    ladd_tider,
+    aktuell_energi_kwh,
+    medel_pris,
+    forbrukning_kw,
+):
+    """Lägg till billig laddning vid 6 kW före prognosterad SOC-brist."""
+    netto_lag_laddeffekt_kw = LAG_EFFEKT_LADD_KW - forbrukning_kw
+    lag_ladd_tider = set()
+    for _ in range(len(planerade_kvartar) + 1):
+        energi_kwh = aktuell_energi_kwh
+        risk_index = None
+        risk_tider = set()
+
+        for index, kvart in enumerate(planerade_kvartar):
+            tid = kvart["time_start"]
+            if tid in ladd_tider:
+                energi_kwh = min(
+                    ANVANDBAR_ENERGIRANG_KWH,
+                    energi_kwh + max(0.0, LADD_EFFEKT_KW - forbrukning_kw) * 0.25,
+                )
+            elif tid in lag_ladd_tider:
+                energi_kwh = min(
+                    ANVANDBAR_ENERGIRANG_KWH,
+                    energi_kwh + netto_lag_laddeffekt_kw * 0.25,
+                )
+            else:
+                energi_efter_kvart = energi_kwh - forbrukning_kw * 0.25
+                if energi_efter_kvart < 0:
+                    risk_tider.add(tid)
+                    if risk_index is None:
+                        risk_index = index
+                energi_kwh = max(0.0, energi_efter_kvart)
+
+        if risk_index is None:
+            return lag_ladd_tider, risk_tider
+
+        riskpris = planerade_kvartar[risk_index]["SEK_per_kWh"]
+        kandidater = (
+            [
+                kvart
+                for kvart in planerade_kvartar[:risk_index]
+                if kvart["time_start"] not in ladd_tider
+                and kvart["time_start"] not in lag_ladd_tider
+                and kvart["SEK_per_kWh"] < riskpris
+                and kvart["SEK_per_kWh"] < medel_pris
+            ]
+            if netto_lag_laddeffekt_kw > 0
+            else []
+        )
+        if not kandidater:
+            return lag_ladd_tider, risk_tider
+
+        billigaste_kvart = min(kandidater, key=lambda kvart: kvart["SEK_per_kWh"])
+        lag_ladd_tider.add(billigaste_kvart["time_start"])
+
+    return lag_ladd_tider, risk_tider
+
+
 def optimera_och_skriv_till_ha():
     idag = datetime.now().date()
     i_morgon = idag + timedelta(days=1)
@@ -172,6 +351,12 @@ def optimera_och_skriv_till_ha():
         print("Inga pris kvartar finns i planeringsfönstret.")
         return
 
+    if not DRY_RUN:
+        radera_skapade_kalenderhandelser(
+            planering_start,
+            planering_slut,
+        )
+
     medel_pris = sum(
         kvart["SEK_per_kWh"] for kvart in planerade_kvartar
     ) / len(planerade_kvartar)
@@ -185,6 +370,14 @@ def optimera_och_skriv_till_ha():
         )[:laddkvartar]
     ]
     print(f"⚡ Valda laddkvartar: {len(ladd_tider)}")
+    lag_ladd_tider, soc_for_lag_tider = planera_lag_effekt_laddning(
+        planerade_kvartar,
+        ladd_tider,
+        aktuell_energi,
+        medel_pris,
+        dygnsmedel_nibe_kw + BASLAST_KW,
+    )
+    print(f"⚡ Valda låg-effektladdningar: {len(lag_ladd_tider)}")
 
     # 5. Loopa och skicka endast kvartar som matchar planeringsfönstret
     uppskattad_energi_kwh = aktuell_energi
@@ -196,6 +389,7 @@ def optimera_och_skriv_till_ha():
         # --- FERROAMP STRATEGI & SOC-KONTROLL ---
         if kvart["time_start"] in ladd_tider:
             beskrivning_json = {
+                "Source": "Energikalender",
                 "UseBatteryAbove": 12000,
                 "ChargeBatteryBelow": 12000,
                 "Hot water mode": "LUXURY",
@@ -212,8 +406,42 @@ def optimera_och_skriv_till_ha():
                 uppskattad_energi_kwh + netto_laddeffekt_kw * 0.25,
             )
 
+        elif kvart["time_start"] in lag_ladd_tider:
+            netto_lag_laddeffekt_kw = (
+                LAG_EFFEKT_LADD_KW - dygnsmedel_nibe_kw - BASLAST_KW
+            )
+            beskrivning_json = {
+                "Source": "Energikalender",
+                "UseBatteryAbove": 6000,
+                "ChargeBatteryBelow": 6000,
+            }
+            uppskattad_soc = anvandbar_energi_till_soc(
+                uppskattad_energi_kwh
+            )
+            summary = (
+                f"⚡ LÅGEFFEKTSLADDA {netto_lag_laddeffekt_kw:.1f} kW"
+                f" - {pris_just_nu:.2f} ~{uppskattad_soc:.0f}%"
+            )
+            uppskattad_energi_kwh = min(
+                ANVANDBAR_ENERGIRANG_KWH,
+                uppskattad_energi_kwh + netto_lag_laddeffekt_kw * 0.25,
+            )
+
+        elif kvart["time_start"] in soc_for_lag_tider:
+            uppskattad_energi_kwh = max(
+                0.0,
+                uppskattad_energi_kwh
+                - (dygnsmedel_nibe_kw + BASLAST_KW) * 0.25,
+            )
+            print(
+                f"⏭ Hoppar över batteridrift {kvart_start_dt.strftime('%H:%M')}: "
+                "prognostiserad SOC skulle understiga 10%"
+            )
+            continue
+
         elif pris_just_nu < medel_pris:
             beskrivning_json = {
+                "Source": "Energikalender",
                 "UseBatteryAbove": 3000,
                 "ChargeBatteryBelow": 0,
                 "Hot water mode": "NORMAL",
@@ -228,6 +456,7 @@ def optimera_och_skriv_till_ha():
 
         else:
             beskrivning_json = {
+                "Source": "Energikalender",
                 "UseBatteryAbove": 0,
                 "ChargeBatteryBelow": 0,
                 "Hot water mode": "ECONOMY",
@@ -259,7 +488,7 @@ def optimera_och_skriv_till_ha():
                 f"[TEST] {kvart_start_dt.strftime('%Y-%m-%d %H:%M')}–"
                 f"{kvart_slut_dt.strftime('%H:%M')} | {summary}"
             )
-            print(json.dumps(ha_payload, indent=2, ensure_ascii=False))
+            # print(json.dumps(ha_payload, indent=2, ensure_ascii=False))
             continue
 
         api_url = f"{HA_URL}/api/services/calendar/create_event"
