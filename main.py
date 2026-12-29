@@ -13,8 +13,8 @@ HA_URL = os.getenv("HA_URL")
 HA_TOKEN = os.getenv("HA_TOKEN")
 CALENDAR_ID = os.getenv("CALENDAR_ID")
 PRISOMRADE = "SE2"
-MAX_ANTAL_LADD_KVARTAR = 12
-ANTAL_KVARTAR_I_KALENDER = 64  # Antal kommande kvartar som skrivs till kalendern
+MAX_ANTAL_LADD_KVARTAR = 40
+ANTAL_KVARTAR_I_KALENDER = 108  # Antal kommande kvartar som skrivs till kalendern
 SOC_SENSOR_ID = "sensor.ferroamp_energy_hub_state_of_charge"
 DYGNSMEDEL_NIBE_SENSOR_ID = "sensor.dygnsmedel_nibe"
 
@@ -22,7 +22,6 @@ ANVANDBAR_ENERGIRANG_KWH = 18.0
 MIN_SOC = 10.0
 MAX_SOC = 100.0
 LADD_EFFEKT_KW = 12.0
-LAG_EFFEKT_LADD_KW = 6.0
 BASLAST_KW = 0.5
 DRY_RUN = False  # Sätt till False för att skriva till HA Kalender
 
@@ -236,64 +235,46 @@ def energibehov_och_laddkvartar(nuvarande_soc, dygnsmedel_nibe_kw):
     return aktuell_energi, behov_kwh, netto_laddeffekt_kw, laddkvartar
 
 
-def planera_lag_effekt_laddning(
+def valj_batterikvartar(
     planerade_kvartar,
     ladd_tider,
     aktuell_energi_kwh,
-    medel_pris,
+    netto_laddeffekt_kw,
     forbrukning_kw,
 ):
-    """Lägg till billig laddning vid 6 kW före prognosterad SOC-brist."""
-    netto_lag_laddeffekt_kw = LAG_EFFEKT_LADD_KW - forbrukning_kw
-    lag_ladd_tider = set()
-    for _ in range(len(planerade_kvartar) + 1):
-        energi_kwh = aktuell_energi_kwh
-        risk_index = None
-        risk_tider = set()
+    """Välj dyraste kvartarna som batteriet klarar med planerade laddningar."""
+    ladd_tider = set(ladd_tider)
+    batterikvartar = set()
+    sorterade_priser = sorted(
+        planerade_kvartar,
+        key=lambda kvart: kvart["SEK_per_kWh"],
+        reverse=True,
+    )
+    for kandidat in sorterade_priser:
+        kandidat_tid = kandidat["time_start"]
+        if kandidat_tid in ladd_tider:
+            continue
 
-        for index, kvart in enumerate(planerade_kvartar):
+        provade_batterikvartar = batterikvartar | {kandidat_tid}
+        energi_kwh = aktuell_energi_kwh
+        genomforbar = True
+        for kvart in planerade_kvartar:
             tid = kvart["time_start"]
             if tid in ladd_tider:
                 energi_kwh = min(
                     ANVANDBAR_ENERGIRANG_KWH,
-                    energi_kwh + max(0.0, LADD_EFFEKT_KW - forbrukning_kw) * 0.25,
+                    energi_kwh + max(0.0, netto_laddeffekt_kw) * 0.25,
                 )
-            elif tid in lag_ladd_tider:
-                energi_kwh = min(
-                    ANVANDBAR_ENERGIRANG_KWH,
-                    energi_kwh + netto_lag_laddeffekt_kw * 0.25,
-                )
-            else:
-                energi_efter_kvart = energi_kwh - forbrukning_kw * 0.25
-                if energi_efter_kvart < 0:
-                    risk_tider.add(tid)
-                    if risk_index is None:
-                        risk_index = index
-                energi_kwh = max(0.0, energi_efter_kvart)
+            elif tid in provade_batterikvartar:
+                energi_kwh -= max(0.0, forbrukning_kw) * 0.25
+                if energi_kwh < 0:
+                    genomforbar = False
+                    break
 
-        if risk_index is None:
-            return lag_ladd_tider, risk_tider
+        if genomforbar:
+            batterikvartar.add(kandidat_tid)
 
-        riskpris = planerade_kvartar[risk_index]["SEK_per_kWh"]
-        kandidater = (
-            [
-                kvart
-                for kvart in planerade_kvartar[:risk_index]
-                if kvart["time_start"] not in ladd_tider
-                and kvart["time_start"] not in lag_ladd_tider
-                and kvart["SEK_per_kWh"] < riskpris
-                and kvart["SEK_per_kWh"] < medel_pris
-            ]
-            if netto_lag_laddeffekt_kw > 0
-            else []
-        )
-        if not kandidater:
-            return lag_ladd_tider, risk_tider
-
-        billigaste_kvart = min(kandidater, key=lambda kvart: kvart["SEK_per_kWh"])
-        lag_ladd_tider.add(billigaste_kvart["time_start"])
-
-    return lag_ladd_tider, risk_tider
+    return batterikvartar
 
 
 def optimera_och_skriv_till_ha():
@@ -357,10 +338,6 @@ def optimera_och_skriv_till_ha():
             planering_slut,
         )
 
-    medel_pris = sum(
-        kvart["SEK_per_kWh"] for kvart in planerade_kvartar
-    ) / len(planerade_kvartar)
-
     # 4. Välj de billigaste laddkvartarna som krävs för det aktuella SOC-behovet
     ladd_tider = [
         kvart["time_start"]
@@ -370,14 +347,14 @@ def optimera_och_skriv_till_ha():
         )[:laddkvartar]
     ]
     print(f"⚡ Valda laddkvartar: {len(ladd_tider)}")
-    lag_ladd_tider, soc_for_lag_tider = planera_lag_effekt_laddning(
+    batteri_tider = valj_batterikvartar(
         planerade_kvartar,
         ladd_tider,
         aktuell_energi,
-        medel_pris,
+        netto_laddeffekt_kw,
         dygnsmedel_nibe_kw + BASLAST_KW,
     )
-    print(f"⚡ Valda låg-effektladdningar: {len(lag_ladd_tider)}")
+    print(f"🔋 Valda batterikvartar: {len(batteri_tider)}")
 
     # 5. Loopa och skicka endast kvartar som matchar planeringsfönstret
     uppskattad_energi_kwh = aktuell_energi
@@ -406,55 +383,7 @@ def optimera_och_skriv_till_ha():
                 uppskattad_energi_kwh + netto_laddeffekt_kw * 0.25,
             )
 
-        elif kvart["time_start"] in lag_ladd_tider:
-            netto_lag_laddeffekt_kw = (
-                LAG_EFFEKT_LADD_KW - dygnsmedel_nibe_kw - BASLAST_KW
-            )
-            beskrivning_json = {
-                "Source": "Energikalender",
-                "UseBatteryAbove": 6000,
-                "ChargeBatteryBelow": 6000,
-            }
-            uppskattad_soc = anvandbar_energi_till_soc(
-                uppskattad_energi_kwh
-            )
-            summary = (
-                f"⚡ LÅGEFFEKTSLADDA {netto_lag_laddeffekt_kw:.1f} kW"
-                f" - {pris_just_nu:.2f} ~{uppskattad_soc:.0f}%"
-            )
-            uppskattad_energi_kwh = min(
-                ANVANDBAR_ENERGIRANG_KWH,
-                uppskattad_energi_kwh + netto_lag_laddeffekt_kw * 0.25,
-            )
-
-        elif kvart["time_start"] in soc_for_lag_tider:
-            uppskattad_energi_kwh = max(
-                0.0,
-                uppskattad_energi_kwh
-                - (dygnsmedel_nibe_kw + BASLAST_KW) * 0.25,
-            )
-            print(
-                f"⏭ Hoppar över batteridrift {kvart_start_dt.strftime('%H:%M')}: "
-                "prognostiserad SOC skulle understiga 10%"
-            )
-            continue
-
-        elif pris_just_nu < medel_pris:
-            beskrivning_json = {
-                "Source": "Energikalender",
-                "UseBatteryAbove": 3000,
-                "ChargeBatteryBelow": 0,
-                "Hot water mode": "NORMAL",
-            }
-            uppskattad_soc = anvandbar_energi_till_soc(
-                uppskattad_energi_kwh
-            )
-            summary = (
-                f"🛑 Kapa över 3 kW"
-                f" - {pris_just_nu:.2f} ~{uppskattad_soc:.0f}%"
-            )
-
-        else:
+        elif kvart["time_start"] in batteri_tider:
             beskrivning_json = {
                 "Source": "Energikalender",
                 "UseBatteryAbove": 0,
@@ -472,6 +401,21 @@ def optimera_och_skriv_till_ha():
                 0.0,
                 uppskattad_energi_kwh
                 - (dygnsmedel_nibe_kw + BASLAST_KW) * 0.25,
+            )
+
+        else:
+            beskrivning_json = {
+                "Source": "Energikalender",
+                "UseBatteryAbove": 12000,
+                "ChargeBatteryBelow": 0,
+                "Hot water mode": "ECONOMY",
+            }
+            uppskattad_soc = anvandbar_energi_till_soc(
+                uppskattad_energi_kwh
+            )
+            summary = (
+                f"⏸️ SPARA BATTERI"
+                f" - {pris_just_nu:.2f} ~{uppskattad_soc:.0f}%"
             )
 
         # Skicka till HA Kalender
