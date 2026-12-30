@@ -1,0 +1,151 @@
+import os
+import secrets
+import threading
+from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
+from contextlib import redirect_stdout
+from io import StringIO
+
+from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from main import config_fran_miljo, optimera_och_skriv_till_ha
+
+
+APP_DATA_DIR = Path(os.getenv("APP_DATA_DIR", "data"))
+CONFIG_FILE = APP_DATA_DIR / "settings.json"
+WEB_DIR = Path(__file__).parent / "web"
+DEFAULT_SETTINGS = {
+    "max_antal_ladd_kvartar": int(os.getenv("MAX_ANTAL_LADD_KVARTAR", "40")),
+    "antal_kvartar_i_kalender": int(os.getenv("ANTAL_KVARTAR_I_KALENDER", "108")),
+}
+
+app = FastAPI(title="Energikalender")
+job_lock = threading.Lock()
+settings_lock = threading.Lock()
+job = {
+    "status": "idle",
+    "started_at": None,
+    "finished_at": None,
+    "log": "",
+    "error": None,
+}
+
+
+class SettingsUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    max_antal_ladd_kvartar: int = Field(ge=0, le=192)
+    antal_kvartar_i_kalender: int = Field(ge=1, le=192)
+
+
+def require_api_key(x_api_key: str | None = Header(default=None)):
+    api_token = os.getenv("APP_API_TOKEN")
+    if not api_token:
+        raise HTTPException(
+            status_code=503,
+            detail="APP_API_TOKEN måste konfigureras innan API:t kan användas.",
+        )
+    if not x_api_key or not secrets.compare_digest(x_api_key, api_token):
+        raise HTTPException(status_code=401, detail="Ogiltig eller saknad API-nyckel.")
+
+
+def read_settings():
+    with settings_lock:
+        try:
+            if not CONFIG_FILE.exists():
+                return DEFAULT_SETTINGS.copy()
+            settings = SettingsUpdate.model_validate_json(CONFIG_FILE.read_text())
+            return settings.model_dump()
+        except (OSError, ValueError) as error:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Kunde inte läsa inställningarna: {error}",
+            ) from error
+
+
+def save_settings(settings: SettingsUpdate):
+    with settings_lock:
+        try:
+            APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+            temporary_file = CONFIG_FILE.with_suffix(".tmp")
+            temporary_file.write_text(settings.model_dump_json(indent=2))
+            temporary_file.replace(CONFIG_FILE)
+        except OSError as error:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Kunde inte spara inställningarna: {error}",
+            ) from error
+
+
+def run_generator(settings):
+    output = StringIO()
+    try:
+        with redirect_stdout(output):
+            base_config = config_fran_miljo()
+            generator_config = replace(
+                base_config,
+                max_antal_ladd_kvartar=settings["max_antal_ladd_kvartar"],
+                antal_kvartar_i_kalender=settings["antal_kvartar_i_kalender"],
+            )
+            optimera_och_skriv_till_ha(generator_config)
+        with job_lock:
+            job.update(status="completed", log=output.getvalue())
+    except Exception as error:
+        with job_lock:
+            job.update(status="failed", log=output.getvalue(), error=str(error))
+    finally:
+        with job_lock:
+            job["finished_at"] = datetime.now(timezone.utc).isoformat()
+
+
+@app.get("/", include_in_schema=False)
+def index():
+    return FileResponse(WEB_DIR / "index.html")
+
+
+@app.get("/api/config", dependencies=[Depends(require_api_key)])
+def get_config():
+    return read_settings()
+
+
+@app.put("/api/config", dependencies=[Depends(require_api_key)])
+def update_config(settings: SettingsUpdate):
+    save_settings(settings)
+    return settings.model_dump()
+
+
+@app.post("/api/generate", status_code=202, dependencies=[Depends(require_api_key)])
+def start_generation():
+    with job_lock:
+        if job["status"] == "running":
+            raise HTTPException(status_code=409, detail="En kalendergenerering pågår redan.")
+        settings = read_settings()
+        job.update(
+            status="running",
+            started_at=datetime.now(timezone.utc).isoformat(),
+            finished_at=None,
+            log="",
+            error=None,
+        )
+        thread = threading.Thread(target=run_generator, args=(settings,), daemon=True)
+        thread.start()
+    return {"status": "running"}
+
+
+@app.get("/api/status", dependencies=[Depends(require_api_key)])
+def get_status():
+    with job_lock:
+        return job.copy()
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(
+        "app:app",
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "8000")),
+    )

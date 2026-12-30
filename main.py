@@ -1,6 +1,7 @@
 import json
 import os
 import math
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import requests
 import websocket
@@ -8,13 +9,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# --- KONFIGURATION ---
-HA_URL = os.getenv("HA_URL")
-HA_TOKEN = os.getenv("HA_TOKEN")
-CALENDAR_ID = os.getenv("CALENDAR_ID")
-PRISOMRADE = "SE2"
-MAX_ANTAL_LADD_KVARTAR = 40
-ANTAL_KVARTAR_I_KALENDER = 108  # Antal kommande kvartar som skrivs till kalendern
+PRISOMRADE = os.getenv("PRISOMRADE", "SE2")
 SOC_SENSOR_ID = "sensor.ferroamp_energy_hub_state_of_charge"
 DYGNSMEDEL_NIBE_SENSOR_ID = "sensor.dygnsmedel_nibe"
 
@@ -23,12 +18,48 @@ MIN_SOC = 10.0
 MAX_SOC = 100.0
 LADD_EFFEKT_KW = 12.0
 BASLAST_KW = 0.5
-DRY_RUN = False  # Sätt till False för att skriva till HA Kalender
 
-HEADERS = {
-    "Authorization": f"Bearer {HA_TOKEN}",
-    "Content-Type": "application/json",
-}
+@dataclass(frozen=True)
+class GeneratorConfig:
+    ha_url: str
+    ha_token: str
+    calendar_id: str
+    max_antal_ladd_kvartar: int = 40
+    antal_kvartar_i_kalender: int = 108
+    dry_run: bool = False
+
+    @property
+    def headers(self):
+        return {
+            "Authorization": f"Bearer {self.ha_token}",
+            "Content-Type": "application/json",
+        }
+
+
+def config_fran_miljo():
+    """Skapar konfiguration från miljövariabler för direkt körning."""
+    ha_url = os.getenv("HA_URL")
+    ha_token = os.getenv("HA_TOKEN")
+    calendar_id = os.getenv("CALENDAR_ID")
+    saknade = [
+        namn
+        for namn, varde in (
+            ("HA_URL", ha_url),
+            ("HA_TOKEN", ha_token),
+            ("CALENDAR_ID", calendar_id),
+        )
+        if not varde
+    ]
+    if saknade:
+        raise RuntimeError(f"Saknar obligatoriska miljövariabler: {', '.join(saknade)}")
+    return GeneratorConfig(
+        ha_url=ha_url.rstrip("/"),
+        ha_token=ha_token,
+        calendar_id=calendar_id,
+        max_antal_ladd_kvartar=int(os.getenv("MAX_ANTAL_LADD_KVARTAR", "40")),
+        antal_kvartar_i_kalender=int(os.getenv("ANTAL_KVARTAR_I_KALENDER", "108")),
+        dry_run=os.getenv("DRY_RUN", "false").lower() == "true",
+    )
 
 
 def ar_handel_skapad_av_skriptet(event):
@@ -50,28 +81,27 @@ def ar_handel_skapad_av_skriptet(event):
     )
 
 
-def radera_skapade_kalenderhandelser(planering_start, planering_slut):
+def radera_skapade_kalenderhandelser(config, planering_start, planering_slut):
     """Raderar tidigare skripthändelser i planeringsfönstret."""
-    kalender_url = f"{HA_URL}/api/calendars/{CALENDAR_ID}"
+    kalender_url = f"{config.ha_url}/api/calendars/{config.calendar_id}"
     try:
         res = requests.get(
             kalender_url,
-            headers=HEADERS,
+            headers=config.headers,
             params={
                 "start": planering_start.isoformat(),
                 "end": planering_slut.isoformat(),
             },
+            timeout=20,
         )
         if res.status_code != 200:
-            print(
-                "❌ Kunde inte hämta befintliga kalenderhändelser "
+            raise RuntimeError(
+                "Kunde inte hämta befintliga kalenderhändelser "
                 f"({res.status_code}): {res.text}"
             )
-            return
         befintliga_handelser = res.json()
     except (requests.RequestException, ValueError) as e:
-        print(f"Nätverksfel vid hämtning av kalenderhändelser: {e}")
-        return
+        raise RuntimeError(f"Nätverksfel vid hämtning av kalenderhändelser: {e}") from e
 
     skript_handelser = []
     for event in befintliga_handelser:
@@ -80,17 +110,16 @@ def radera_skapade_kalenderhandelser(planering_start, planering_slut):
             if uid:
                 skript_handelser.append((event, uid))
             else:
-                print(
-                    f"⚠️ Kunde inte radera "
-                    f"'{event.get('summary', 'Okänd händelse')}': "
-                    "händelse-ID saknas"
+                raise RuntimeError(
+                    f"Kunde inte säkert ersätta '{event.get('summary', 'Okänd händelse')}': "
+                    "händelse-ID saknas."
                 )
 
     if not skript_handelser:
         print("🗑 Raderade 0 tidigare skripthändelser.")
         return
 
-    websocket_url = HA_URL.replace("https://", "wss://", 1).replace(
+    websocket_url = config.ha_url.replace("https://", "wss://", 1).replace(
         "http://", "ws://", 1
     )
     websocket_url = f"{websocket_url.rstrip('/')}/api/websocket"
@@ -102,14 +131,14 @@ def radera_skapade_kalenderhandelser(planering_start, planering_slut):
             not isinstance(auth_required, dict)
             or auth_required.get("type") != "auth_required"
         ):
-            print(f"❌ Oväntat svar från Home Assistant: {auth_required}")
-            return
+            raise RuntimeError(f"Oväntat svar från Home Assistant: {auth_required}")
 
-        ws.send(json.dumps({"type": "auth", "access_token": HA_TOKEN}))
+        ws.send(json.dumps({"type": "auth", "access_token": config.ha_token}))
         auth_result = json.loads(ws.recv())
         if not isinstance(auth_result, dict) or auth_result.get("type") != "auth_ok":
-            print(f"❌ Home Assistant WebSocket-autentisering misslyckades: {auth_result}")
-            return
+            raise RuntimeError(
+                f"Home Assistant WebSocket-autentisering misslyckades: {auth_result}"
+            )
 
         raderade = 0
         for request_id, (event, uid) in enumerate(skript_handelser, start=1):
@@ -118,7 +147,7 @@ def radera_skapade_kalenderhandelser(planering_start, planering_slut):
                     {
                         "id": request_id,
                         "type": "calendar/event/delete",
-                        "entity_id": CALENDAR_ID,
+                        "entity_id": config.calendar_id,
                         "uid": uid,
                     }
                 )
@@ -133,14 +162,14 @@ def radera_skapade_kalenderhandelser(planering_start, planering_slut):
                 print(f"🗑 Raderat tidigare händelse: {event.get('summary', '')}")
             else:
                 fel = result.get("error", {})
-                print(
-                    f"❌ Kunde inte radera '{event.get('summary', 'Okänd händelse')}': "
+                raise RuntimeError(
+                    f"Kunde inte radera '{event.get('summary', 'Okänd händelse')}': "
                     f"{fel.get('message', result)}"
                 )
 
         print(f"🗑 Raderade {raderade} tidigare skripthändelser.")
     except (websocket.WebSocketException, OSError, ValueError, TypeError) as e:
-        print(f"❌ Fel vid kalenderborttagning via WebSocket: {e}")
+        raise RuntimeError(f"Fel vid kalenderborttagning via WebSocket: {e}") from e
     finally:
         if ws is not None:
             ws.close()
@@ -151,51 +180,44 @@ def hamta_priser_for_datum(datum):
     manad_dag = datum.strftime("%m-%d")
     url = f"https://elprisetjustnu.se/api/v1/prices/{aar}/{manad_dag}_{PRISOMRADE}.json"
     try:
-        res = requests.get(url)
+        res = requests.get(url, timeout=20)
         if res.status_code == 200:
             return res.json()
-    except Exception as e:
-        print(f"Kunde inte hämta priser för {manad_dag}: {e}")
+        if res.status_code != 404:
+            res.raise_for_status()
+    except requests.RequestException as e:
+        raise RuntimeError(f"Kunde inte hämta priser för {manad_dag}: {e}") from e
     return None
 
 
-def hamta_batteri_soc():
+def hamta_batteri_soc(config):
     """Hämtar aktuellt SOC-värde från Home Assistant"""
-    url = f"{HA_URL}/api/states/{SOC_SENSOR_ID}"
+    url = f"{config.ha_url}/api/states/{SOC_SENSOR_ID}"
     try:
-        res = requests.get(url, headers=HEADERS)
+        res = requests.get(url, headers=config.headers, timeout=20)
         if res.status_code == 200:
             data = res.json()
             # Tillståndet (state) returneras alltid som en sträng i HA, gör om till float
             soc = float(data["state"])
             print(f"🔋 Aktuell batteriladdning (SOC): {soc}%")
             return soc
-        else:
-            print(
-                f"⚠️ Kunde inte hämta SOC. HA svarade med statuskod: {res.status_code}"
-            )
-    except Exception as e:
-        print(f"⚠️ Nätverksfel vid hämtning av SOC: {e}")
-
-    # Fallback: Om HA är nere eller sensorn krånglar, returnera 50% så vi inte kraschar skriptet
-    return 50.0
+        res.raise_for_status()
+    except (requests.RequestException, KeyError, TypeError, ValueError) as e:
+        raise RuntimeError(f"Kunde inte hämta batteriets SOC från Home Assistant: {e}") from e
 
 
-def hamta_sensor_varde(sensor_id, namn, fallback=0.0):
+def hamta_sensor_varde(config, sensor_id, namn):
     """Hämtar ett numeriskt sensorvärde från Home Assistant."""
-    url = f"{HA_URL}/api/states/{sensor_id}"
+    url = f"{config.ha_url}/api/states/{sensor_id}"
     try:
-        res = requests.get(url, headers=HEADERS)
+        res = requests.get(url, headers=config.headers, timeout=20)
         if res.status_code == 200:
             varde = float(res.json()["state"])
             print(f"📊 {namn}: {varde:.2f}")
             return varde
-        print(f"⚠️ Kunde inte hämta {namn}. HA svarade med statuskod: {res.status_code}")
+        res.raise_for_status()
     except (requests.RequestException, KeyError, TypeError, ValueError) as e:
-        print(f"⚠️ Kunde inte läsa {namn}: {e}")
-
-    print(f"⚠️ Använder fallback {fallback:.2f} för {namn}")
-    return fallback
+        raise RuntimeError(f"Kunde inte läsa {namn} från Home Assistant: {e}") from e
 
 
 def soc_till_anvandbar_energi(soc):
@@ -217,7 +239,9 @@ def anvandbar_energi_till_soc(energi_kwh):
     return 50.0 + ((begransad_energi - 9.0) / 9.0) * 50.0
 
 
-def energibehov_och_laddkvartar(nuvarande_soc, dygnsmedel_nibe_kw):
+def energibehov_och_laddkvartar(
+    nuvarande_soc, dygnsmedel_nibe_kw, max_antal_ladd_kvartar
+):
     """Beräknar batteribehov och antal nödvändiga laddkvartar."""
     aktuell_energi = soc_till_anvandbar_energi(nuvarande_soc)
     behov_kwh = max(0.0, ANVANDBAR_ENERGIRANG_KWH - aktuell_energi)
@@ -230,7 +254,7 @@ def energibehov_och_laddkvartar(nuvarande_soc, dygnsmedel_nibe_kw):
     else:
         energi_per_kvart_kwh = netto_laddeffekt_kw * 0.25
         laddkvartar = math.ceil(behov_kwh / energi_per_kvart_kwh)
-        laddkvartar = min(laddkvartar, MAX_ANTAL_LADD_KVARTAR)
+        laddkvartar = min(laddkvartar, max_antal_ladd_kvartar)
 
     return aktuell_energi, behov_kwh, netto_laddeffekt_kw, laddkvartar
 
@@ -277,19 +301,24 @@ def valj_batterikvartar(
     return batterikvartar
 
 
-def optimera_och_skriv_till_ha():
+def optimera_och_skriv_till_ha(config=None):
+    config = config or config_fran_miljo()
     idag = datetime.now().date()
     i_morgon = idag + timedelta(days=1)
 
     # 1. Hämta SOC från Home Assistant
-    nuvarande_soc = hamta_batteri_soc()
+    nuvarande_soc = hamta_batteri_soc(config)
     dygnsmedel_nibe_kw = hamta_sensor_varde(
+        config,
         DYGNSMEDEL_NIBE_SENSOR_ID,
         "Dygnsmedel NIBE",
-        fallback=0.0,
     )
     aktuell_energi, behov_kwh, netto_laddeffekt_kw, laddkvartar = (
-        energibehov_och_laddkvartar(nuvarande_soc, dygnsmedel_nibe_kw)
+        energibehov_och_laddkvartar(
+            nuvarande_soc,
+            dygnsmedel_nibe_kw,
+            config.max_antal_ladd_kvartar,
+        )
     )
     print(
         f"🔋 Användbar energi: {aktuell_energi:.2f} kWh, "
@@ -304,19 +333,18 @@ def optimera_och_skriv_till_ha():
     if pris_data and morgondagens_data:
         pris_data.extend(morgondagens_data)
     elif not pris_data:
-        print("Ingen prisdata tillgänglig alls.")
-        return
+        raise RuntimeError("Ingen prisdata tillgänglig för dagens datum.")
 
     # 3. Definiera planeringsfönstret
     # Startar 30 minuter framåt och omfattar valt antal kvartar.
     nu = datetime.now()
     planering_start = nu + timedelta(minutes=30)
     planering_slut = planering_start + timedelta(
-        minutes=15 * ANTAL_KVARTAR_I_KALENDER
+        minutes=15 * config.antal_kvartar_i_kalender
     )
 
     print(
-        f"Planerar {ANTAL_KVARTAR_I_KALENDER} kvartar mellan: "
+        f"Planerar {config.antal_kvartar_i_kalender} kvartar mellan: "
         f"{planering_start.strftime('%H:%M')} och "
         f"{planering_slut.strftime('%H:%M')}"
     )
@@ -329,11 +357,17 @@ def optimera_och_skriv_till_ha():
             planerade_kvartar.append(kvart)
 
     if not planerade_kvartar:
-        print("Inga pris kvartar finns i planeringsfönstret.")
-        return
+        raise RuntimeError("Inga pris-kvartar finns i planeringsfönstret.")
+    if len(planerade_kvartar) < config.antal_kvartar_i_kalender:
+        raise RuntimeError(
+            f"Prisdata täcker bara {len(planerade_kvartar)} av "
+            f"{config.antal_kvartar_i_kalender} planerade kvartar. "
+            "Inga kalenderhändelser har ändrats."
+        )
 
-    if not DRY_RUN:
+    if not config.dry_run:
         radera_skapade_kalenderhandelser(
+            config,
             planering_start,
             planering_slut,
         )
@@ -420,14 +454,14 @@ def optimera_och_skriv_till_ha():
 
         # Skicka till HA Kalender
         ha_payload = {
-            "entity_id": CALENDAR_ID,
+            "entity_id": config.calendar_id,
             "summary": summary,
             "description": json.dumps(beskrivning_json, indent=2),
             "start_date_time": kvart_start_dt.strftime("%Y-%m-%d %H:%M:%S"),
             "end_date_time": kvart_slut_dt.strftime("%Y-%m-%d %H:%M:%S"),
         }
 
-        if DRY_RUN:
+        if config.dry_run:
             print(
                 f"[TEST] {kvart_start_dt.strftime('%Y-%m-%d %H:%M')}–"
                 f"{kvart_slut_dt.strftime('%H:%M')} | {summary}"
@@ -435,20 +469,27 @@ def optimera_och_skriv_till_ha():
             # print(json.dumps(ha_payload, indent=2, ensure_ascii=False))
             continue
 
-        api_url = f"{HA_URL}/api/services/calendar/create_event"
+        api_url = f"{config.ha_url}/api/services/calendar/create_event"
         try:
-            res = requests.post(api_url, headers=HEADERS, json=ha_payload)
+            res = requests.post(
+                api_url,
+                headers=config.headers,
+                json=ha_payload,
+                timeout=20,
+            )
             if res.status_code == 200:
                 print(
                     f"✔ Skapat event för {kvart_start_dt.strftime('%H:%M')} -> {summary}"
                 )
             else:
-                print(
-                    f"❌ Misslyckades för {kvart_start_dt.strftime('%H:%M')}: {res.text}"
+                raise RuntimeError(
+                    f"Misslyckades att skapa kalenderhändelse "
+                    f"{kvart_start_dt.strftime('%H:%M')} "
+                    f"({res.status_code}): {res.text}"
                 )
-        except Exception as e:
-            print(f"Nätverksfel vid kalenderskrivning: {e}")
+        except requests.RequestException as e:
+            raise RuntimeError(f"Nätverksfel vid kalenderskrivning: {e}") from e
 
 
 if __name__ == "__main__":
-    optimera_och_skriv_till_ha()
+    optimera_och_skriv_till_ha(config_fran_miljo())

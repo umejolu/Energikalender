@@ -1,3 +1,5 @@
 requests
 python-dotenv
 websocket-client
+fastapi
+uvicorn

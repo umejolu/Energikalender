@@ -1,0 +1,75 @@
+# Energikalender
+
+Energikalendern kan köras som webbapp. Webbgränssnittet låter dig ändra
+`MAX_ANTAL_LADD_KVARTAR` och `ANTAL_KVARTAR_I_KALENDER`, spara inställningarna
+och starta kalendergenerering i Home Assistant. Inställningarna sparas i
+`/data/settings.json` i containern.
+
+## Driftsätt på TrueNAS SCALE
+
+Bygg och starta appen från katalogen som innehåller projektet med Docker Compose
+(eller skapa motsvarande Custom App med samma image, miljövariabler, port och
+beständiga lagring):
+
+1. Ange variablerna nedan i TrueNAS/Compose. `APP_API_TOKEN` ska vara en lång,
+   slumpmässig nyckel som inte används någon annanstans.
+2. Välj en ledig värdport i `APP_PORT` (standard `8000`) och exponera den mot
+   containerns port `8000`.
+3. Montera en beständig katalog/volym på `/data`.
+4. Öppna `http://<TrueNAS-IP>:<APP_PORT>` och anslut med `APP_API_TOKEN`.
+
+Med Docker Compose körs appen med `docker compose up -d --build` från
+projektkatalogen efter att variablerna har konfigurerats. Begränsa åtkomsten
+till betrodda nätverk; exponera inte appen direkt mot internet utan HTTPS och
+ytterligare åtkomstskydd.
+
+Obligatoriska miljövariabler:
+
+| Variabel | Beskrivning |
+| --- | --- |
+| `APP_API_TOKEN` | Skyddar appens API, inklusive start av kalendergenerering |
+| `HA_URL` | Home Assistant-adress, exempelvis `http://homeassistant.local:8123` |
+| `HA_TOKEN` | Home Assistant långlivad åtkomsttoken |
+| `CALENDAR_ID` | Kalenderns entity_id, exempelvis `calendar.energikalender` |
+
+Valfria variabler: `APP_PORT` (standard `8000`) och `PRISOMRADE` (standard
+`SE2`). För direkt körning av generatorn stöds även
+`MAX_ANTAL_LADD_KVARTAR`, `ANTAL_KVARTAR_I_KALENDER` och `DRY_RUN`.
+
+## Home Assistant-styrning
+
+Appens API använder samma `APP_API_TOKEN` som webbgränssnittet. Lägg nyckeln i
+Home Assistants `secrets.yaml`:
+
+```yaml
+energikalender_api_token: "byt-till-din-appnyckel"
+```
+
+Lägg sedan till detta under `rest_command:` i `configuration.yaml`:
+
+```yaml
+rest_command:
+  energikalender_generera:
+    url: "http://<TrueNAS-IP>:8000/api/generate"
+    method: POST
+    headers:
+      X-API-Key: !secret energikalender_api_token
+```
+
+Anropa `rest_command.energikalender_generera` från ett skript eller en
+automation. Byt porten i URL:en om `APP_PORT` inte är `8000`. Genereringen körs
+i bakgrunden och förhindrar att flera körningar startas samtidigt. Status och
+logg kan hämtas från `GET /api/status`, och aktuella parametrar från
+`GET /api/config`; båda kräver samma `X-API-Key`-header.
+
+## API
+
+| Metod | Sökväg | Funktion |
+| --- | --- | --- |
+| `GET` | `/api/config` | Läs planeringsparametrar |
+| `PUT` | `/api/config` | Spara planeringsparametrar |
+| `POST` | `/api/generate` | Starta generering |
+| `GET` | `/api/status` | Läs körstatus, fel och logg |
+
+Alla API-anrop kräver headern `X-API-Key`. Kalendergenerering kräver fungerande
+åtkomst till Home Assistant och dess sensorer.

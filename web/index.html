@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Energikalender</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+    body { max-width: 720px; margin: 3rem auto; padding: 0 1.25rem; }
+    h1 { margin-bottom: .25rem; }
+    .muted { color: #888; }
+    form, section { border: 1px solid #8885; border-radius: 12px; padding: 1.25rem; margin: 1.25rem 0; }
+    label { display: block; margin: 1rem 0 .35rem; font-weight: 600; }
+    input { box-sizing: border-box; width: 100%; max-width: 24rem; padding: .65rem; }
+    button { margin: 1rem .5rem 0 0; padding: .7rem 1rem; cursor: pointer; }
+    #message { min-height: 1.5rem; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .error { color: #c33; }
+  </style>
+</head>
+<body>
+  <h1>Energikalender</h1>
+  <p class="muted">Ställ in planeringen och skapa kalenderhändelser i Home Assistant.</p>
+
+  <form id="token-form">
+    <label for="api-token">Appens API-nyckel</label>
+    <input id="api-token" type="password" autocomplete="current-password" required>
+    <button type="submit">Anslut</button>
+  </form>
+
+  <form id="settings-form" hidden>
+    <h2>Planeringsinställningar</h2>
+    <label for="max-charge">Max antal laddkvartar</label>
+    <input id="max-charge" type="number" min="0" max="192" required>
+    <label for="calendar-quarters">Antal kvartar i kalendern</label>
+    <input id="calendar-quarters" type="number" min="1" max="192" required>
+    <button type="submit">Spara inställningar</button>
+    <button id="generate" type="button">Generera kalender</button>
+  </form>
+
+  <section>
+    <h2>Status</h2>
+    <p id="message" role="status">Ange API-nyckeln för att ansluta.</p>
+    <pre id="log"></pre>
+  </section>
+
+  <script>
+    const tokenForm = document.querySelector("#token-form");
+    const settingsForm = document.querySelector("#settings-form");
+    const tokenInput = document.querySelector("#api-token");
+    const message = document.querySelector("#message");
+    const log = document.querySelector("#log");
+    let statusTimer;
+
+    tokenInput.value = sessionStorage.getItem("api-token") || "";
+
+    async function api(path, options = {}) {
+      const response = await fetch(path, {
+        ...options,
+        headers: {
+          "X-API-Key": sessionStorage.getItem("api-token") || "",
+          ...(options.headers || {}),
+          ...(options.body ? { "Content-Type": "application/json" } : {})
+        }
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.detail || `HTTP ${response.status}`);
+      return data;
+    }
+
+    function showError(error) {
+      message.textContent = error.message;
+      message.className = "error";
+    }
+
+    async function loadSettings() {
+      const config = await api("/api/config");
+      document.querySelector("#max-charge").value = config.max_antal_ladd_kvartar;
+      document.querySelector("#calendar-quarters").value = config.antal_kvartar_i_kalender;
+      tokenForm.hidden = true;
+      settingsForm.hidden = false;
+      message.textContent = "Ansluten.";
+      message.className = "";
+      await refreshStatus();
+      clearInterval(statusTimer);
+      statusTimer = setInterval(refreshStatus, 3000);
+    }
+
+    async function refreshStatus() {
+      try {
+        const state = await api("/api/status");
+        const descriptions = {
+          idle: "Redo.",
+          running: "Kalendern genereras…",
+          completed: "Genereringen slutfördes.",
+          failed: `Genereringen misslyckades: ${state.error}`
+        };
+        message.textContent = descriptions[state.status] || state.status;
+        message.className = state.status === "failed" ? "error" : "";
+        log.textContent = state.log || "";
+      } catch (error) {
+        showError(error);
+      }
+    }
+
+    tokenForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      sessionStorage.setItem("api-token", tokenInput.value);
+      try {
+        await loadSettings();
+      } catch (error) {
+        sessionStorage.removeItem("api-token");
+        showError(error);
+      }
+    });
+
+    settingsForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      try {
+        const settings = {
+          max_antal_ladd_kvartar: Number(document.querySelector("#max-charge").value),
+          antal_kvartar_i_kalender: Number(document.querySelector("#calendar-quarters").value)
+        };
+        await api("/api/config", { method: "PUT", body: JSON.stringify(settings) });
+        message.textContent = "Inställningarna har sparats.";
+        message.className = "";
+      } catch (error) {
+        showError(error);
+      }
+    });
+
+    document.querySelector("#generate").addEventListener("click", async () => {
+      try {
+        await api("/api/generate", { method: "POST" });
+        await refreshStatus();
+      } catch (error) {
+        showError(error);
+      }
+    });
+  </script>
+</body>
+</html>
