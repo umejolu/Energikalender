@@ -13,7 +13,12 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
 import requests
 
-from main import config_fran_miljo, optimera_och_skriv_till_ha
+from main import (
+    berakna_prognos,
+    config_fran_miljo,
+    hamta_tillganglig_prisdata,
+    optimera_och_skriv_till_ha,
+)
 
 
 APP_DATA_DIR = Path(os.getenv("APP_DATA_DIR", "data"))
@@ -23,9 +28,10 @@ DEFAULT_SETTINGS = {
     "max_antal_ladd_kvartar": int(os.getenv("MAX_ANTAL_LADD_KVARTAR", "40")),
     "antal_kvartar_i_kalender": int(os.getenv("ANTAL_KVARTAR_I_KALENDER", "108")),
     "min_soc": float(os.getenv("MIN_SOC", "10")),
+    "baslast_kw": float(os.getenv("BASLAST_KW", "0.5")),
     "alla_tillgangliga_kvartar": False,
 }
-PRICE_IN_SUMMARY = re.compile(r"\s-\s(\d+(?:[.,]\d+)?)\s~")
+PRICE_IN_SUMMARY = re.compile(r"\s-\s(-?\d+(?:[.,]\d+)?)\s~")
 
 app = FastAPI(title="Energikalender")
 job_lock = threading.Lock()
@@ -45,6 +51,7 @@ class SettingsUpdate(BaseModel):
     max_antal_ladd_kvartar: int = Field(default=40, ge=0, le=192)
     antal_kvartar_i_kalender: int = Field(default=108, ge=1, le=192)
     min_soc: float = Field(default=10, ge=10, le=95)
+    baslast_kw: float = Field(default=0.5, ge=0, le=20)
     alla_tillgangliga_kvartar: bool = False
 
 
@@ -97,6 +104,7 @@ def run_generator(settings):
                 max_antal_ladd_kvartar=settings["max_antal_ladd_kvartar"],
                 antal_kvartar_i_kalender=settings["antal_kvartar_i_kalender"],
                 min_soc=settings["min_soc"],
+                baslast_kw=settings["baslast_kw"],
                 alla_tillgangliga_kvartar=settings["alla_tillgangliga_kvartar"],
             )
             optimera_och_skriv_till_ha(generator_config)
@@ -155,6 +163,11 @@ def calendar_page():
     return FileResponse(WEB_DIR / "calendar.html")
 
 
+@app.get("/chart", include_in_schema=False)
+def chart_page():
+    return FileResponse(WEB_DIR / "chart.html")
+
+
 @app.get("/api/events", dependencies=[Depends(require_api_key)])
 def get_upcoming_events():
     config = config_fran_miljo()
@@ -184,15 +197,50 @@ def get_upcoming_events():
             start_value = start_value.get("dateTime") or start_value.get("date")
         summary = event.get("summary", "")
         match = PRICE_IN_SUMMARY.search(summary)
+        price = float(match.group(1).replace(",", ".")) if match else None
         upcoming.append(
             {
                 "start": start_value,
-                "price": match.group(1).replace(",", ".") if match else None,
+                "price": price,
                 "summary": summary,
             }
         )
     upcoming.sort(key=lambda event: event["start"] or "")
     return upcoming
+
+
+@app.get("/api/chart", dependencies=[Depends(require_api_key)])
+def get_chart_data():
+    try:
+        settings = read_settings()
+        config = replace(
+            config_fran_miljo(),
+            max_antal_ladd_kvartar=settings["max_antal_ladd_kvartar"],
+            antal_kvartar_i_kalender=settings["antal_kvartar_i_kalender"],
+            min_soc=settings["min_soc"],
+            baslast_kw=settings["baslast_kw"],
+            alla_tillgangliga_kvartar=True,
+        )
+        prognosis = berakna_prognos(
+            config,
+            hamta_tillganglig_prisdata(),
+            planering_start=datetime.now().astimezone(),
+            logga=False,
+        )
+    except (RuntimeError, ValueError) as error:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Kunde inte beräkna diagramdata: {error}",
+        ) from error
+    return [
+        {
+            "time": item["time_start"],
+            "price": item["price"],
+            "estimated_soc": item["estimated_soc"],
+            "action": item["action"],
+        }
+        for item in prognosis["items"]
+    ]
 
 
 if __name__ == "__main__":

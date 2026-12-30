@@ -21,7 +21,11 @@
 </head>
 <body>
   <h1>Kommande kalenderbokningar</h1>
-  <nav><a href="/">Inställningar</a><a href="/calendar">Kommande bokningar</a></nav>
+  <nav>
+    <a href="/">Inställningar</a>
+    <a href="/calendar">Kommande bokningar</a>
+    <a href="/chart">Pris och SOC</a>
+  </nav>
   <button id="refresh" type="button">Uppdatera</button>
   <p id="message" class="muted" role="status">Ange API-nyckeln på inställningssidan först.</p>
   <table>
@@ -58,9 +62,14 @@
                 dateStyle: "short", timeStyle: "short"
               }).format(start)
             : (event.start || "—");
+          const priceText = event.price === null
+            ? "—"
+            : `${new Intl.NumberFormat("sv-SE", {
+                minimumFractionDigits: 2, maximumFractionDigits: 2
+              }).format(event.price)} kr/kWh`;
           for (const value of [
             startText,
-            event.price === null ? "—" : event.price,
+            priceText,
             event.summary || "—"
           ]) {
             const cell = document.createElement("td");

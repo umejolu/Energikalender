@@ -1,9 +1,8 @@
 import json
 import os
 import math
-import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 import requests
 import websocket
 from dotenv import load_dotenv
@@ -28,6 +27,7 @@ class GeneratorConfig:
     max_antal_ladd_kvartar: int = 40
     antal_kvartar_i_kalender: int = 108
     min_soc: float = MIN_SOC
+    baslast_kw: float = BASLAST_KW
     alla_tillgangliga_kvartar: bool = False
     dry_run: bool = False
 
@@ -62,6 +62,7 @@ def config_fran_miljo():
         max_antal_ladd_kvartar=int(os.getenv("MAX_ANTAL_LADD_KVARTAR", "40")),
         antal_kvartar_i_kalender=int(os.getenv("ANTAL_KVARTAR_I_KALENDER", "108")),
         min_soc=float(os.getenv("MIN_SOC", str(MIN_SOC))),
+        baslast_kw=float(os.getenv("BASLAST_KW", str(BASLAST_KW))),
         dry_run=os.getenv("DRY_RUN", "false").lower() == "true",
     )
 
@@ -194,6 +195,17 @@ def hamta_priser_for_datum(datum):
     return None
 
 
+def hamta_tillganglig_prisdata(datum=None):
+    datum = datum or datetime.now().date()
+    imorgon = datum + timedelta(days=1)
+    pris_data = (hamta_priser_for_datum(datum) or []) + (
+        hamta_priser_for_datum(imorgon) or []
+    )
+    if not pris_data:
+        raise RuntimeError("Ingen prisdata tillgänglig för idag eller imorgon.")
+    return pris_data
+
+
 def hamta_batteri_soc(config):
     """Hämtar aktuellt SOC-värde från Home Assistant"""
     url = f"{config.ha_url}/api/states/{SOC_SENSOR_ID}"
@@ -254,7 +266,11 @@ def anvandbar_energi_till_soc(energi_kwh, min_soc=MIN_SOC):
 
 
 def energibehov_och_laddkvartar(
-    nuvarande_soc, dygnsmedel_nibe_kw, max_antal_ladd_kvartar, min_soc=MIN_SOC
+    nuvarande_soc,
+    dygnsmedel_nibe_kw,
+    max_antal_ladd_kvartar,
+    min_soc=MIN_SOC,
+    baslast_kw=BASLAST_KW,
 ):
     """Beräknar batteribehov och antal nödvändiga laddkvartar."""
     aktuell_energi = soc_till_anvandbar_energi(nuvarande_soc, min_soc)
@@ -262,9 +278,7 @@ def energibehov_och_laddkvartar(
         ANVANDBAR_ENERGIRANG_KWH - _soc_till_total_energi(min_soc)
     )
     behov_kwh = max(0.0, max_anvandbar_energi - aktuell_energi)
-    netto_laddeffekt_kw = (
-        LADD_EFFEKT_KW - dygnsmedel_nibe_kw - BASLAST_KW
-    )
+    netto_laddeffekt_kw = LADD_EFFEKT_KW - dygnsmedel_nibe_kw - baslast_kw
 
     if behov_kwh <= 0 or netto_laddeffekt_kw <= 0:
         laddkvartar = 0
@@ -319,69 +333,54 @@ def valj_batterikvartar(
     return batterikvartar
 
 
-def optimera_och_skriv_till_ha(config=None):
-    config = config or config_fran_miljo()
-    idag = datetime.now().date()
-    i_morgon = idag + timedelta(days=1)
+def format_svenskt_decimal(varde, decimaler=2):
+    return f"{varde:.{decimaler}f}".replace(".", ",")
 
-    # 1. Hämta SOC från Home Assistant
-    nuvarande_soc = hamta_batteri_soc(config)
-    dygnsmedel_nibe_kw = hamta_sensor_varde(
-        config,
-        DYGNSMEDEL_NIBE_SENSOR_ID,
-        "Dygnsmedel NIBE",
-    )
+
+def berakna_prognos(
+    config,
+    pris_data,
+    nu=None,
+    planering_start=None,
+    aktuell_soc=None,
+    dygnsmedel_nibe_kw=None,
+    logga=True,
+):
+    """Beräknar kalenderåtgärder och SOC-prognos utan att skriva till HA."""
+    nu = nu or datetime.now()
+    if aktuell_soc is None:
+        aktuell_soc = hamta_batteri_soc(config)
+    if dygnsmedel_nibe_kw is None:
+        dygnsmedel_nibe_kw = hamta_sensor_varde(
+            config,
+            DYGNSMEDEL_NIBE_SENSOR_ID,
+            "Dygnsmedel NIBE",
+        )
+
     aktuell_energi, behov_kwh, netto_laddeffekt_kw, laddkvartar = (
         energibehov_och_laddkvartar(
-            nuvarande_soc,
+            aktuell_soc,
             dygnsmedel_nibe_kw,
             config.max_antal_ladd_kvartar,
             config.min_soc,
+            config.baslast_kw,
         )
     )
     max_anvandbar_energi = (
         ANVANDBAR_ENERGIRANG_KWH - _soc_till_total_energi(config.min_soc)
     )
-    print(
-        f"🔋 Användbar energi: {aktuell_energi:.2f} kWh, "
-        f"behov: {behov_kwh:.2f} kWh, "
-        f"nettoladdning: {netto_laddeffekt_kw:.2f} kW"
-    )
-
-    # 2. Hämta all tillgänglig prisdata
-    pris_data = (hamta_priser_for_datum(idag) or []) + (
-        hamta_priser_for_datum(i_morgon) or []
-    )
-    if not pris_data:
-        raise RuntimeError("Ingen prisdata tillgänglig för idag eller imorgon.")
-
-    # 3. Definiera planeringsfönstret
-    # Startar 30 minuter framåt och omfattar valt antal kvartar.
-    nu = datetime.now()
-    planering_start = nu + timedelta(minutes=30)
-    planering_slut = (
+    start = planering_start or nu + timedelta(minutes=30)
+    start = start.replace(tzinfo=None)
+    slut = (
         None
         if config.alla_tillgangliga_kvartar
-        else planering_start
-        + timedelta(minutes=15 * config.antal_kvartar_i_kalender)
+        else start + timedelta(minutes=15 * config.antal_kvartar_i_kalender)
     )
-
-    if planering_slut:
-        print(
-            f"Planerar {config.antal_kvartar_i_kalender} kvartar mellan: "
-            f"{planering_start.strftime('%H:%M')} och "
-            f"{planering_slut.strftime('%H:%M')}"
-        )
-    else:
-        print("Planerar alla tillgängliga pris-kvartar.")
 
     planerade_kvartar = []
     for kvart in pris_data:
-        kvart_start_dt = datetime.fromisoformat(kvart["time_start"])
-        kvart_start_naive = kvart_start_dt.replace(tzinfo=None)
-        if planering_start <= kvart_start_naive and (
-            planering_slut is None or kvart_start_naive < planering_slut
-        ):
+        kvart_start = datetime.fromisoformat(kvart["time_start"]).replace(tzinfo=None)
+        if start <= kvart_start and (slut is None or kvart_start < slut):
             planerade_kvartar.append(kvart)
     planerade_kvartar.sort(key=lambda kvart: kvart["time_start"])
 
@@ -396,120 +395,140 @@ def optimera_och_skriv_till_ha(config=None):
             f"{config.antal_kvartar_i_kalender} planerade kvartar. "
             "Inga kalenderhändelser har ändrats."
         )
-    if planering_slut is None:
-        planering_slut = (
+    if slut is None:
+        slut = (
             datetime.fromisoformat(planerade_kvartar[-1]["time_start"])
             .replace(tzinfo=None)
             + timedelta(minutes=15)
         )
+
+    if logga:
         print(
-            f"Planerar {len(planerade_kvartar)} kvartar fram till "
-            f"{planering_slut.strftime('%Y-%m-%d %H:%M')}."
+            f"🔋 SOC: {aktuell_soc:.1f} %, användbar energi: "
+            f"{aktuell_energi:.2f} kWh, behov: {behov_kwh:.2f} kWh, "
+            f"nettoladdning: {netto_laddeffekt_kw:.2f} kW"
+        )
+        print(
+            f"📊 Planerar {len(planerade_kvartar)} kvartar mellan "
+            f"{start.strftime('%Y-%m-%d %H:%M')} och "
+            f"{slut.strftime('%Y-%m-%d %H:%M')}."
         )
 
-    if not config.dry_run:
-        radera_skapade_kalenderhandelser(
-            config,
-            planering_start,
-            planering_slut,
-        )
-
-    # 4. Välj de billigaste laddkvartarna som krävs för det aktuella SOC-behovet
-    ladd_tider = [
+    ladd_tider = {
         kvart["time_start"]
-        for kvart in sorted(
-            planerade_kvartar,
-            key=lambda x: x["SEK_per_kWh"],
-        )[:laddkvartar]
-    ]
-    print(f"⚡ Valda laddkvartar: {len(ladd_tider)}")
+        for kvart in sorted(planerade_kvartar, key=lambda item: item["SEK_per_kWh"])[
+            :laddkvartar
+        ]
+    }
     batteri_tider = valj_batterikvartar(
         planerade_kvartar,
         ladd_tider,
         aktuell_energi,
         netto_laddeffekt_kw,
-        dygnsmedel_nibe_kw + BASLAST_KW,
+        dygnsmedel_nibe_kw + config.baslast_kw,
         max_anvandbar_energi,
     )
-    print(f"🔋 Valda batterikvartar: {len(batteri_tider)}")
 
-    # 5. Loopa och skicka endast kvartar som matchar planeringsfönstret
+    prognos = []
     uppskattad_energi_kwh = aktuell_energi
     for kvart in planerade_kvartar:
-        kvart_start_dt = datetime.fromisoformat(kvart["time_start"])
-        pris_just_nu = kvart["SEK_per_kWh"]
-        kvart_slut_dt = kvart_start_dt + timedelta(minutes=15)
-
-        # --- FERROAMP STRATEGI & SOC-KONTROLL ---
+        kvart_start = datetime.fromisoformat(kvart["time_start"])
+        pris = float(kvart["SEK_per_kWh"])
+        uppskattad_soc = anvandbar_energi_till_soc(
+            uppskattad_energi_kwh, config.min_soc
+        )
         if kvart["time_start"] in ladd_tider:
-            beskrivning_json = {
+            action = "charge"
+            description = {
                 "Source": "Energikalender",
                 "UseBatteryAbove": 12000,
                 "ChargeBatteryBelow": 12000,
                 "Hot water mode": "LUXURY",
             }
-            uppskattad_soc = anvandbar_energi_till_soc(
-                uppskattad_energi_kwh, config.min_soc
-            )
             summary = (
-                f"⚡ LADDA {netto_laddeffekt_kw:.1f} kW"
-                f" - {pris_just_nu:.2f} ~{uppskattad_soc:.0f}%"
+                f"⚡ LADDA {format_svenskt_decimal(netto_laddeffekt_kw, 1)} kW"
+                f" - {format_svenskt_decimal(pris)} "
+                f"~{uppskattad_soc:.0f}%"
             )
             uppskattad_energi_kwh = min(
                 max_anvandbar_energi,
                 uppskattad_energi_kwh + netto_laddeffekt_kw * 0.25,
             )
-
         elif kvart["time_start"] in batteri_tider:
-            beskrivning_json = {
+            action = "battery"
+            description = {
                 "Source": "Energikalender",
                 "UseBatteryAbove": 0,
                 "ChargeBatteryBelow": 0,
                 "Hot water mode": "ECONOMY",
             }
-            uppskattad_soc = anvandbar_energi_till_soc(
-                uppskattad_energi_kwh, config.min_soc
-            )
             summary = (
-                f"🔋 DRIFT (Batteri)"
-                f" - {pris_just_nu:.2f} ~{uppskattad_soc:.0f}%"
+                f"🔋 DRIFT (Batteri) - {format_svenskt_decimal(pris)} "
+                f"~{uppskattad_soc:.0f}%"
             )
             uppskattad_energi_kwh = max(
                 0.0,
                 uppskattad_energi_kwh
-                - (dygnsmedel_nibe_kw + BASLAST_KW) * 0.25,
+                - (dygnsmedel_nibe_kw + config.baslast_kw) * 0.25,
             )
-
         else:
-            beskrivning_json = {
+            action = "save"
+            description = {
                 "Source": "Energikalender",
                 "UseBatteryAbove": 12000,
                 "ChargeBatteryBelow": 0,
                 "Hot water mode": "ECONOMY",
             }
-            uppskattad_soc = anvandbar_energi_till_soc(
-                uppskattad_energi_kwh, config.min_soc
-            )
             summary = (
-                f"⏸️ SPARA BATTERI"
-                f" - {pris_just_nu:.2f} ~{uppskattad_soc:.0f}%"
+                f"⏸️ SPARA BATTERI - {format_svenskt_decimal(pris)} "
+                f"~{uppskattad_soc:.0f}%"
             )
 
-        # Skicka till HA Kalender
+        prognos.append(
+            {
+                "time_start": kvart_start.isoformat(),
+                "price": pris,
+                "estimated_soc": uppskattad_soc,
+                "action": action,
+                "summary": summary,
+                "description": description,
+                "start": kvart_start,
+                "end": kvart_start + timedelta(minutes=15),
+            }
+        )
+
+    if logga:
+        print(f"⚡ Valda laddkvartar: {len(ladd_tider)}")
+        print(f"🔋 Valda batterikvartar: {len(batteri_tider)}")
+    return {"items": prognos, "start": start, "end": slut}
+
+
+def optimera_och_skriv_till_ha(config=None):
+    config = config or config_fran_miljo()
+    pris_data = hamta_tillganglig_prisdata()
+    prognos = berakna_prognos(config, pris_data)
+
+    if not config.dry_run:
+        radera_skapade_kalenderhandelser(
+            config,
+            prognos["start"],
+            prognos["end"],
+        )
+
+    for kvart in prognos["items"]:
         ha_payload = {
             "entity_id": config.calendar_id,
-            "summary": summary,
-            "description": json.dumps(beskrivning_json, indent=2),
-            "start_date_time": kvart_start_dt.strftime("%Y-%m-%d %H:%M:%S"),
-            "end_date_time": kvart_slut_dt.strftime("%Y-%m-%d %H:%M:%S"),
+            "summary": kvart["summary"],
+            "description": json.dumps(kvart["description"], indent=2),
+            "start_date_time": kvart["start"].strftime("%Y-%m-%d %H:%M:%S"),
+            "end_date_time": kvart["end"].strftime("%Y-%m-%d %H:%M:%S"),
         }
 
         if config.dry_run:
             print(
-                f"[TEST] {kvart_start_dt.strftime('%Y-%m-%d %H:%M')}–"
-                f"{kvart_slut_dt.strftime('%H:%M')} | {summary}"
+                f"[TEST] {kvart['start'].strftime('%Y-%m-%d %H:%M')}–"
+                f"{kvart['end'].strftime('%H:%M')} | {kvart['summary']}"
             )
-            # print(json.dumps(ha_payload, indent=2, ensure_ascii=False))
             continue
 
         api_url = f"{config.ha_url}/api/services/calendar/create_event"
@@ -522,12 +541,13 @@ def optimera_och_skriv_till_ha(config=None):
             )
             if res.status_code == 200:
                 print(
-                    f"✔ Skapat event för {kvart_start_dt.strftime('%H:%M')} -> {summary}"
+                    f"✔ Skapat event för "
+                    f"{kvart['start'].strftime('%H:%M')} -> {kvart['summary']}"
                 )
             else:
                 raise RuntimeError(
                     f"Misslyckades att skapa kalenderhändelse "
-                    f"{kvart_start_dt.strftime('%H:%M')} "
+                    f"{kvart['start'].strftime('%H:%M')} "
                     f"({res.status_code}): {res.text}"
                 )
         except requests.RequestException as e:

@@ -24,7 +24,11 @@
 <body>
   <h1>Energikalender</h1>
   <p class="muted">Ställ in planeringen och skapa kalenderhändelser i Home Assistant.</p>
-  <nav><a href="/">Inställningar</a><a href="/calendar">Kommande bokningar</a></nav>
+  <nav>
+    <a href="/">Inställningar</a>
+    <a href="/calendar">Kommande bokningar</a>
+    <a href="/chart">Pris och SOC</a>
+  </nav>
 
   <form id="token-form">
     <label for="api-token">Appens API-nyckel</label>
@@ -40,6 +44,8 @@
     <input id="calendar-quarters" type="number" min="1" max="192" required>
     <label for="min-soc">Minsta batterinivå (SOC %)</label>
     <input id="min-soc" type="number" min="10" max="95" step="0.1" required>
+    <label for="baseload">Baslast (kW)</label>
+    <input id="baseload" type="number" min="0" max="20" step="0.1" required>
     <label class="checkbox" for="all-quarters">
       <input id="all-quarters" type="checkbox">
       Alla tillgängliga kvartar
@@ -88,6 +94,7 @@
       document.querySelector("#max-charge").value = config.max_antal_ladd_kvartar;
       document.querySelector("#calendar-quarters").value = config.antal_kvartar_i_kalender;
       document.querySelector("#min-soc").value = config.min_soc;
+      document.querySelector("#baseload").value = config.baslast_kw;
       document.querySelector("#all-quarters").checked = config.alla_tillgangliga_kvartar;
       document.querySelector("#calendar-quarters").disabled = config.alla_tillgangliga_kvartar;
       tokenForm.hidden = true;
@@ -134,6 +141,7 @@
           max_antal_ladd_kvartar: Number(document.querySelector("#max-charge").value),
           antal_kvartar_i_kalender: Number(document.querySelector("#calendar-quarters").value),
           min_soc: Number(document.querySelector("#min-soc").value),
+          baslast_kw: Number(document.querySelector("#baseload").value),
           alla_tillgangliga_kvartar: document.querySelector("#all-quarters").checked
         };
         await api("/api/config", { method: "PUT", body: JSON.stringify(settings) });

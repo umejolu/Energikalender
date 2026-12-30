@@ -1,11 +1,13 @@
 # Energikalender
 
 Energikalendern kan köras som webbapp. Webbgränssnittet låter dig ändra
-`MAX_ANTAL_LADD_KVARTAR` och `ANTAL_KVARTAR_I_KALENDER`, spara inställningarna
-och ställa in minsta SOC, välja alla tillgängliga pris-kvartar och starta
-kalendergenerering i Home Assistant. Sidan **Kommande bokningar** listar
-starttid, pris och kalenderhändelsens rubrik för de kommande 30 dagarna.
-Inställningarna sparas i `/data/settings.json` i containern.
+`MAX_ANTAL_LADD_KVARTAR`, `ANTAL_KVARTAR_I_KALENDER`, minsta SOC och baslast,
+välja alla tillgängliga pris-kvartar och starta kalendergenerering i
+Home Assistant. Sidan
+**Kommande bokningar** listar starttid, pris och kalenderhändelsens rubrik för
+de kommande 30 dagarna. Sidan **Pris och SOC** visar tillgängliga elpriser och
+en beräknad SOC-prognos med dubbla Y-axlar. Inställningarna sparas i
+`/data/settings.json` i containern.
 
 Minsta SOC begränsas till 10–95 %, eftersom generatorns batterimodell använder
 10 % som lägsta modellerade laddnivå. Generatorn planerar batteridrift bara när
@@ -42,7 +44,8 @@ Obligatoriska miljövariabler:
 
 Valfria variabler: `APP_PORT` (standard `8000`) och `PRISOMRADE` (standard
 `SE2`). För direkt körning av generatorn stöds även
-`MAX_ANTAL_LADD_KVARTAR`, `ANTAL_KVARTAR_I_KALENDER` och `DRY_RUN`.
+`MAX_ANTAL_LADD_KVARTAR`, `ANTAL_KVARTAR_I_KALENDER`, `MIN_SOC`,
+`BASLAST_KW` och `DRY_RUN`.
 
 ## Home Assistant-styrning
 
@@ -79,6 +82,7 @@ logg kan hämtas från `GET /api/status`, och aktuella parametrar från
 | `POST` | `/api/generate` | Starta generering |
 | `GET` | `/api/status` | Läs körstatus, fel och logg |
 | `GET` | `/api/events` | Lista kalenderhändelser för kommande 30 dagar |
+| `GET` | `/api/chart` | Hämta pris- och SOC-prognos för tillgängliga kvartar |
 
 Alla API-anrop kräver headern `X-API-Key`. Kalendergenerering kräver fungerande
 åtkomst till Home Assistant och dess sensorer.

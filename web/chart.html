@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pris och SOC - Energikalender</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font: 16px system-ui, sans-serif;
+      color: #17243a;
+      background: #f2f6fb;
+    }
+    body { max-width: 1160px; margin: 2.5rem auto; padding: 0 1.25rem; }
+    nav { display: flex; gap: 1.2rem; margin: 1rem 0 1.5rem; }
+    a { color: #315e9e; }
+    .card {
+      padding: 1.5rem;
+      border: 1px solid #dfe7f1;
+      border-radius: 18px;
+      background: white;
+      box-shadow: 0 12px 35px #233c5910;
+    }
+    .heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; }
+    h1 { margin: 0; font-size: clamp(1.6rem, 4vw, 2.3rem); }
+    h2 { margin: .35rem 0 1.3rem; font-size: 1rem; font-weight: 400; color: #64748b; }
+    button {
+      border: 0;
+      border-radius: 9px;
+      padding: .7rem 1rem;
+      color: white;
+      background: #315e9e;
+      font: inherit;
+      cursor: pointer;
+    }
+    button:hover { background: #244b81; }
+    .legend { display: flex; gap: 1.5rem; align-items: center; flex-wrap: wrap; margin: .5rem 0 1rem; color: #475569; }
+    .legend span { display: inline-flex; gap: .5rem; align-items: center; }
+    .swatch { display: inline-block; width: 18px; height: 4px; border-radius: 5px; background: #4386d7; }
+    .swatch.soc { background: #15a88a; }
+    canvas { display: block; width: 100%; height: 440px; }
+    #message { min-height: 1.5rem; color: #64748b; }
+    .error { color: #b42318 !important; }
+    @media (max-width: 640px) {
+      body { margin: 1.25rem auto; padding: 0 .75rem; }
+      .card { padding: 1rem .5rem; }
+      .heading { align-items: center; }
+      canvas { height: 360px; }
+    }
+  </style>
+</head>
+<body>
+  <nav>
+    <a href="/">Inställningar</a>
+    <a href="/calendar">Kommande bokningar</a>
+    <a href="/chart">Pris och SOC</a>
+  </nav>
+  <main class="card">
+    <div class="heading">
+      <div>
+        <h1>Elpris och batteri</h1>
+        <h2>Pris och beräknad laddning över alla tillgängliga pris-kvartar</h2>
+      </div>
+      <button id="refresh" type="button">Uppdatera</button>
+    </div>
+    <div class="legend">
+      <span><i class="swatch"></i> Elpris (kr/kWh)</span>
+      <span><i class="swatch soc"></i> Beräknad SOC (%)</span>
+    </div>
+    <p id="message" role="status">Ange API-nyckeln på inställningssidan först.</p>
+    <canvas id="chart" aria-label="Diagram över elpris och beräknad batteriladdning"></canvas>
+  </main>
+  <script>
+    const canvas = document.querySelector("#chart");
+    const context = canvas.getContext("2d");
+    const message = document.querySelector("#message");
+    const numberFormat = new Intl.NumberFormat("sv-SE", {
+      minimumFractionDigits: 2, maximumFractionDigits: 2
+    });
+    const timeFormat = new Intl.DateTimeFormat("sv-SE", {
+      day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"
+    });
+    let points = [];
+
+    function drawChart() {
+      if (!points.length) return;
+      const bounds = canvas.getBoundingClientRect();
+      const width = Math.max(320, bounds.width);
+      const height = bounds.height;
+      const scale = window.devicePixelRatio || 1;
+      canvas.width = Math.round(width * scale);
+      canvas.height = Math.round(height * scale);
+      context.setTransform(scale, 0, 0, scale, 0, 0);
+      context.clearRect(0, 0, width, height);
+
+      const plot = { left: 62, right: width - 62, top: 24, bottom: height - 52 };
+      const plotWidth = plot.right - plot.left;
+      const plotHeight = plot.bottom - plot.top;
+      let minPrice = Math.min(...points.map((point) => point.price));
+      let maxPrice = Math.max(...points.map((point) => point.price));
+      if (minPrice === maxPrice) {
+        minPrice -= .5;
+        maxPrice += .5;
+      }
+      const padding = (maxPrice - minPrice) * .12;
+      minPrice = Math.min(0, minPrice - padding);
+      maxPrice = Math.max(0, maxPrice + padding);
+      const x = (index) => plot.left + index * plotWidth / Math.max(1, points.length - 1);
+      const priceY = (value) => plot.bottom - (value - minPrice) / (maxPrice - minPrice) * plotHeight;
+      const socY = (value) => plot.bottom - value / 100 * plotHeight;
+      const zeroY = priceY(0);
+
+      context.font = "12px system-ui, sans-serif";
+      context.textBaseline = "middle";
+      for (let tick = 0; tick <= 4; tick++) {
+        const ratio = tick / 4;
+        const y = plot.bottom - ratio * plotHeight;
+        const priceValue = minPrice + ratio * (maxPrice - minPrice);
+        const socValue = ratio * 100;
+        context.beginPath();
+        context.strokeStyle = "#e8edf4";
+        context.lineWidth = 1;
+        context.moveTo(plot.left, y);
+        context.lineTo(plot.right, y);
+        context.stroke();
+        context.fillStyle = "#64748b";
+        context.textAlign = "right";
+        context.fillText(numberFormat.format(priceValue), plot.left - 10, y);
+        context.textAlign = "left";
+        context.fillText(`${Math.round(socValue)}%`, plot.right + 10, y);
+      }
+
+      const barWidth = Math.max(2, Math.min(18, plotWidth / points.length * .62));
+      points.forEach((point, index) => {
+        const pointY = priceY(point.price);
+        const barTop = Math.min(pointY, zeroY);
+        const barBottom = Math.max(pointY, zeroY);
+        const gradient = context.createLinearGradient(0, barTop, 0, barBottom);
+        gradient.addColorStop(0, "#68a7f2");
+        gradient.addColorStop(1, "#dcecff");
+        context.fillStyle = gradient;
+        context.beginPath();
+        context.roundRect(
+          x(index) - barWidth / 2,
+          barTop,
+          barWidth,
+          Math.max(1, barBottom - barTop),
+          [4, 4, 0, 0]
+        );
+        context.fill();
+      });
+
+      context.beginPath();
+      context.strokeStyle = "#15a88a";
+      context.lineWidth = 3;
+      context.lineJoin = "round";
+      context.lineCap = "round";
+      points.forEach((point, index) => {
+        const px = x(index);
+        const py = socY(point.estimated_soc);
+        if (index === 0) context.moveTo(px, py);
+        else context.lineTo(px, py);
+      });
+      context.stroke();
+      points.forEach((point, index) => {
+        context.beginPath();
+        context.fillStyle = "#15a88a";
+        context.arc(x(index), socY(point.estimated_soc), 2.5, 0, Math.PI * 2);
+        context.fill();
+      });
+
+      const labelCount = Math.min(6, points.length);
+      context.fillStyle = "#64748b";
+      context.textAlign = "center";
+      context.textBaseline = "top";
+      for (let tick = 0; tick < labelCount; tick++) {
+        const index = Math.round(tick * (points.length - 1) / Math.max(1, labelCount - 1));
+        context.fillText(timeFormat.format(new Date(points[index].time)), x(index), plot.bottom + 14);
+      }
+    }
+
+    async function loadChart() {
+      const token = sessionStorage.getItem("api-token");
+      if (!token) {
+        message.textContent = "Ange API-nyckeln på inställningssidan först.";
+        message.className = "error";
+        return;
+      }
+      message.textContent = "Hämtar priser och beräknar SOC…";
+      message.className = "";
+      try {
+        const response = await fetch("/api/chart", {
+          headers: { "X-API-Key": token }
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || `HTTP ${response.status}`);
+        points = result;
+        drawChart();
+        const first = timeFormat.format(new Date(points[0].time));
+        const last = timeFormat.format(new Date(points[points.length - 1].time));
+        message.textContent = `${points.length} kvartar · ${first} – ${last}`;
+      } catch (error) {
+        points = [];
+        context.clearRect(0, 0, canvas.width, canvas.height);
+        message.textContent = error.message;
+        message.className = "error";
+      }
+    }
+
+    document.querySelector("#refresh").addEventListener("click", loadChart);
+    new ResizeObserver(drawChart).observe(canvas);
+    loadChart();
+  </script>
+</body>
+</html>

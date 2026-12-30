@@ -11,6 +11,12 @@ import main
 
 
 class SocReserveTests(unittest.TestCase):
+    def test_base_load_changes_charge_power_calculation(self):
+        low_baseload = main.energibehov_och_laddkvartar(10, 1, 40, baslast_kw=0.5)
+        high_baseload = main.energibehov_och_laddkvartar(10, 1, 40, baslast_kw=1.5)
+        self.assertEqual(low_baseload[2], 10.5)
+        self.assertEqual(high_baseload[2], 9.5)
+
     def test_soc_at_configured_minimum_has_no_usable_energy(self):
         self.assertEqual(main.soc_till_anvandbar_energi(20, min_soc=20), 0)
         self.assertEqual(main.anvandbar_energi_till_soc(0, min_soc=20), 20)
@@ -64,6 +70,7 @@ class SocReserveTests(unittest.TestCase):
             main.optimera_och_skriv_till_ha(config)
 
         self.assertEqual(output.getvalue().count("[TEST]"), len(prices))
+        self.assertIn("- 1,00", output.getvalue())
 
 
 class WebFeatureTests(unittest.TestCase):
@@ -101,11 +108,13 @@ class WebFeatureTests(unittest.TestCase):
                 "max_antal_ladd_kvartar": 40,
                 "antal_kvartar_i_kalender": 108,
                 "min_soc": 25,
+                "baslast_kw": 0.8,
                 "alla_tillgangliga_kvartar": True,
             }
         )
         web_app.update_config(settings)
         self.assertEqual(web_app.get_config()["min_soc"], 25)
+        self.assertEqual(web_app.get_config()["baslast_kw"], 0.8)
         self.assertTrue(web_app.get_config()["alla_tillgangliga_kvartar"])
 
     def test_calendar_events_include_price_from_generated_summary(self):
@@ -117,12 +126,47 @@ class WebFeatureTests(unittest.TestCase):
                 return [{
                     "start": datetime(2026, 12, 31, 10, 15).isoformat(),
                     "summary": "⚡ LADDA 8.0 kW - 1.25 ~50%",
+                }, {
+                    "start": datetime(2026, 12, 31, 10, 30).isoformat(),
+                    "summary": "⏸️ SPARA BATTERI - -0,25 ~48%",
                 }]
 
         with patch.object(web_app.requests, "get", return_value=FakeResponse()):
             events = web_app.get_upcoming_events()
-        self.assertEqual(events[0]["price"], "1.25")
+        self.assertEqual(events[0]["price"], 1.25)
         self.assertEqual(events[0]["summary"], "⚡ LADDA 8.0 kW - 1.25 ~50%")
+        self.assertEqual(events[1]["price"], -0.25)
+
+    def test_chart_api_returns_price_and_soc_forecast_points(self):
+        web_app.update_config(
+            web_app.SettingsUpdate(
+                max_antal_ladd_kvartar=40,
+                antal_kvartar_i_kalender=108,
+                min_soc=20,
+                baslast_kw=0.8,
+                alla_tillgangliga_kvartar=False,
+            )
+        )
+        point = {
+            "time_start": "2026-12-31T10:15:00",
+            "price": 1.25,
+            "estimated_soc": 64.0,
+            "action": "battery",
+        }
+        with (
+            patch.object(web_app, "hamta_tillganglig_prisdata", return_value=[]),
+            patch.object(
+                web_app,
+                "berakna_prognos",
+                return_value={"items": [point]},
+            ) as forecast_mock,
+        ):
+            result = web_app.get_chart_data()
+        self.assertEqual(result[0]["price"], 1.25)
+        self.assertEqual(result[0]["estimated_soc"], 64.0)
+        chart_config = forecast_mock.call_args.args[0]
+        self.assertEqual(chart_config.baslast_kw, 0.8)
+        self.assertTrue(chart_config.alla_tillgangliga_kvartar)
 
 
 if __name__ == "__main__":
