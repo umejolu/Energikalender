@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kommande bokningar - Energikalender</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+    body { max-width: 1000px; margin: 3rem auto; padding: 0 1.25rem; }
+    nav { display: flex; gap: 1rem; margin: 1rem 0; }
+    button { padding: .65rem 1rem; cursor: pointer; }
+    table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
+    th, td { padding: .7rem; border-bottom: 1px solid #8885; text-align: left; }
+    th { white-space: nowrap; }
+    .muted { color: #888; }
+    .error { color: #c33; }
+    @media (max-width: 600px) {
+      th, td { padding: .5rem .3rem; font-size: .9rem; }
+    }
+  </style>
+</head>
+<body>
+  <h1>Kommande kalenderbokningar</h1>
+  <nav><a href="/">Inställningar</a><a href="/calendar">Kommande bokningar</a></nav>
+  <button id="refresh" type="button">Uppdatera</button>
+  <p id="message" class="muted" role="status">Ange API-nyckeln på inställningssidan först.</p>
+  <table>
+    <thead>
+      <tr><th>Starttid</th><th>Pris (SEK/kWh)</th><th>Kalenderbokning</th></tr>
+    </thead>
+    <tbody id="events"></tbody>
+  </table>
+  <script>
+    const message = document.querySelector("#message");
+    const rows = document.querySelector("#events");
+
+    async function loadEvents() {
+      const token = sessionStorage.getItem("api-token");
+      if (!token) {
+        message.textContent = "Ange API-nyckeln på inställningssidan först.";
+        message.className = "muted";
+        return;
+      }
+      message.textContent = "Hämtar kalenderbokningar…";
+      message.className = "muted";
+      try {
+        const response = await fetch("/api/events", {
+          headers: { "X-API-Key": token }
+        });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.detail || `HTTP ${response.status}`);
+        rows.replaceChildren();
+        for (const event of result) {
+          const row = document.createElement("tr");
+          const start = event.start ? new Date(event.start) : null;
+          const startText = start && !Number.isNaN(start.getTime())
+            ? new Intl.DateTimeFormat("sv-SE", {
+                dateStyle: "short", timeStyle: "short"
+              }).format(start)
+            : (event.start || "—");
+          for (const value of [
+            startText,
+            event.price === null ? "—" : event.price,
+            event.summary || "—"
+          ]) {
+            const cell = document.createElement("td");
+            cell.textContent = value;
+            row.append(cell);
+          }
+          rows.append(row);
+        }
+        message.textContent = result.length
+          ? `${result.length} bokningar (nästa 30 dagar).`
+          : "Inga kommande bokningar hittades.";
+      } catch (error) {
+        message.textContent = error.message;
+        message.className = "error";
+      }
+    }
+
+    document.querySelector("#refresh").addEventListener("click", loadEvents);
+    loadEvents();
+  </script>
+</body>
+</html>

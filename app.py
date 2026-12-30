@@ -1,8 +1,9 @@
 import os
+import re
 import secrets
 import threading
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from contextlib import redirect_stdout
 from io import StringIO
@@ -10,6 +11,7 @@ from io import StringIO
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field
+import requests
 
 from main import config_fran_miljo, optimera_och_skriv_till_ha
 
@@ -20,7 +22,10 @@ WEB_DIR = Path(__file__).parent / "web"
 DEFAULT_SETTINGS = {
     "max_antal_ladd_kvartar": int(os.getenv("MAX_ANTAL_LADD_KVARTAR", "40")),
     "antal_kvartar_i_kalender": int(os.getenv("ANTAL_KVARTAR_I_KALENDER", "108")),
+    "min_soc": float(os.getenv("MIN_SOC", "10")),
+    "alla_tillgangliga_kvartar": False,
 }
+PRICE_IN_SUMMARY = re.compile(r"\s-\s(\d+(?:[.,]\d+)?)\s~")
 
 app = FastAPI(title="Energikalender")
 job_lock = threading.Lock()
@@ -37,8 +42,10 @@ job = {
 class SettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    max_antal_ladd_kvartar: int = Field(ge=0, le=192)
-    antal_kvartar_i_kalender: int = Field(ge=1, le=192)
+    max_antal_ladd_kvartar: int = Field(default=40, ge=0, le=192)
+    antal_kvartar_i_kalender: int = Field(default=108, ge=1, le=192)
+    min_soc: float = Field(default=10, ge=10, le=95)
+    alla_tillgangliga_kvartar: bool = False
 
 
 def require_api_key(x_api_key: str | None = Header(default=None)):
@@ -89,6 +96,8 @@ def run_generator(settings):
                 base_config,
                 max_antal_ladd_kvartar=settings["max_antal_ladd_kvartar"],
                 antal_kvartar_i_kalender=settings["antal_kvartar_i_kalender"],
+                min_soc=settings["min_soc"],
+                alla_tillgangliga_kvartar=settings["alla_tillgangliga_kvartar"],
             )
             optimera_och_skriv_till_ha(generator_config)
         with job_lock:
@@ -139,6 +148,51 @@ def start_generation():
 def get_status():
     with job_lock:
         return job.copy()
+
+
+@app.get("/calendar", include_in_schema=False)
+def calendar_page():
+    return FileResponse(WEB_DIR / "calendar.html")
+
+
+@app.get("/api/events", dependencies=[Depends(require_api_key)])
+def get_upcoming_events():
+    config = config_fran_miljo()
+    start = datetime.now().astimezone()
+    end = start + timedelta(days=30)
+    try:
+        response = requests.get(
+            f"{config.ha_url}/api/calendars/{config.calendar_id}",
+            headers=config.headers,
+            params={"start": start.isoformat(), "end": end.isoformat()},
+            timeout=20,
+        )
+        response.raise_for_status()
+        events = response.json()
+        if not isinstance(events, list):
+            raise ValueError("Home Assistant returnerade ett ogiltigt kalenderformat.")
+    except (requests.RequestException, ValueError) as error:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Kunde inte hämta kalenderhändelser från Home Assistant: {error}",
+        ) from error
+
+    upcoming = []
+    for event in events:
+        start_value = event.get("start")
+        if isinstance(start_value, dict):
+            start_value = start_value.get("dateTime") or start_value.get("date")
+        summary = event.get("summary", "")
+        match = PRICE_IN_SUMMARY.search(summary)
+        upcoming.append(
+            {
+                "start": start_value,
+                "price": match.group(1).replace(",", ".") if match else None,
+                "summary": summary,
+            }
+        )
+    upcoming.sort(key=lambda event: event["start"] or "")
+    return upcoming
 
 
 if __name__ == "__main__":

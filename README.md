@@ -2,8 +2,16 @@
 
 Energikalendern kan köras som webbapp. Webbgränssnittet låter dig ändra
 `MAX_ANTAL_LADD_KVARTAR` och `ANTAL_KVARTAR_I_KALENDER`, spara inställningarna
-och starta kalendergenerering i Home Assistant. Inställningarna sparas i
-`/data/settings.json` i containern.
+och ställa in minsta SOC, välja alla tillgängliga pris-kvartar och starta
+kalendergenerering i Home Assistant. Sidan **Kommande bokningar** listar
+starttid, pris och kalenderhändelsens rubrik för de kommande 30 dagarna.
+Inställningarna sparas i `/data/settings.json` i containern.
+
+Minsta SOC begränsas till 10–95 %, eftersom generatorns batterimodell använder
+10 % som lägsta modellerade laddnivå. Generatorn planerar batteridrift bara när
+den beräknade energin inte underskrider denna reserv. Med **Alla tillgängliga
+kvartar** planeras alla pris-kvartar som pris-API:t returnerar för idag och
+imorgon; om nästa dags priser ännu inte publicerats används bara dagens data.
 
 ## Driftsätt på TrueNAS SCALE
 
@@ -70,6 +78,7 @@ logg kan hämtas från `GET /api/status`, och aktuella parametrar från
 | `PUT` | `/api/config` | Spara planeringsparametrar |
 | `POST` | `/api/generate` | Starta generering |
 | `GET` | `/api/status` | Läs körstatus, fel och logg |
+| `GET` | `/api/events` | Lista kalenderhändelser för kommande 30 dagar |
 
 Alla API-anrop kräver headern `X-API-Key`. Kalendergenerering kräver fungerande
 åtkomst till Home Assistant och dess sensorer.

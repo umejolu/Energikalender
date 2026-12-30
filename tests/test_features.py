@@ -1,0 +1,129 @@
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from datetime import datetime, timedelta
+from io import StringIO
+from unittest.mock import patch
+
+import app as web_app
+import main
+
+
+class SocReserveTests(unittest.TestCase):
+    def test_soc_at_configured_minimum_has_no_usable_energy(self):
+        self.assertEqual(main.soc_till_anvandbar_energi(20, min_soc=20), 0)
+        self.assertEqual(main.anvandbar_energi_till_soc(0, min_soc=20), 20)
+
+    def test_battery_quarters_cannot_consume_below_reserve(self):
+        quarters = [
+            {"time_start": "2026-12-30T10:00:00+01:00", "SEK_per_kWh": 2.0},
+            {"time_start": "2026-12-30T10:15:00+01:00", "SEK_per_kWh": 1.0},
+        ]
+        selected = main.valj_batterikvartar(
+            quarters,
+            [],
+            aktuell_energi_kwh=1,
+            netto_laddeffekt_kw=0,
+            forbrukning_kw=4,
+            max_anvandbar_energi=5,
+        )
+        self.assertEqual(selected, {quarters[0]["time_start"]})
+
+    def test_all_available_mode_writes_each_available_quarter(self):
+        fixed_now = datetime.now().replace(second=0, microsecond=0)
+        first_quarter = fixed_now + timedelta(minutes=30)
+        prices = [
+            {
+                "time_start": (first_quarter + timedelta(minutes=15 * index)).isoformat(),
+                "SEK_per_kWh": 1.0 + index,
+            }
+            for index in range(3)
+        ]
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fixed_now.replace(tzinfo=tz) if tz else fixed_now
+
+        config = main.GeneratorConfig(
+            ha_url="http://home-assistant",
+            ha_token="token",
+            calendar_id="calendar.energy",
+            alla_tillgangliga_kvartar=True,
+            dry_run=True,
+        )
+        output = StringIO()
+        with (
+            patch.object(main, "datetime", FixedDateTime),
+            patch.object(main, "hamta_batteri_soc", return_value=100),
+            patch.object(main, "hamta_sensor_varde", return_value=1),
+            patch.object(main, "hamta_priser_for_datum", side_effect=[prices, None]),
+            redirect_stdout(output),
+        ):
+            main.optimera_och_skriv_till_ha(config)
+
+        self.assertEqual(output.getvalue().count("[TEST]"), len(prices))
+
+
+class WebFeatureTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.settings_path = os.path.join(self.temporary_directory.name, "settings.json")
+        self.patches = [
+            patch.object(
+                web_app,
+                "APP_DATA_DIR",
+                web_app.Path(self.temporary_directory.name),
+            ),
+            patch.object(web_app, "CONFIG_FILE", web_app.Path(self.settings_path)),
+            patch.dict(
+                os.environ,
+                {
+                    "APP_API_TOKEN": "test-key",
+                    "HA_URL": "http://home-assistant",
+                    "HA_TOKEN": "ha-token",
+                    "CALENDAR_ID": "calendar.energy",
+                },
+            ),
+        ]
+        for item in self.patches:
+            item.start()
+
+    def tearDown(self):
+        for item in reversed(self.patches):
+            item.stop()
+        self.temporary_directory.cleanup()
+
+    def test_config_persists_min_soc_and_all_quarters(self):
+        settings = web_app.SettingsUpdate.model_validate(
+            {
+                "max_antal_ladd_kvartar": 40,
+                "antal_kvartar_i_kalender": 108,
+                "min_soc": 25,
+                "alla_tillgangliga_kvartar": True,
+            }
+        )
+        web_app.update_config(settings)
+        self.assertEqual(web_app.get_config()["min_soc"], 25)
+        self.assertTrue(web_app.get_config()["alla_tillgangliga_kvartar"])
+
+    def test_calendar_events_include_price_from_generated_summary(self):
+        class FakeResponse:
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return [{
+                    "start": datetime(2026, 12, 31, 10, 15).isoformat(),
+                    "summary": "⚡ LADDA 8.0 kW - 1.25 ~50%",
+                }]
+
+        with patch.object(web_app.requests, "get", return_value=FakeResponse()):
+            events = web_app.get_upcoming_events()
+        self.assertEqual(events[0]["price"], "1.25")
+        self.assertEqual(events[0]["summary"], "⚡ LADDA 8.0 kW - 1.25 ~50%")
+
+
+if __name__ == "__main__":
+    unittest.main()

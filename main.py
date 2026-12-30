@@ -1,8 +1,9 @@
 import json
 import os
 import math
+import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import requests
 import websocket
 from dotenv import load_dotenv
@@ -26,6 +27,8 @@ class GeneratorConfig:
     calendar_id: str
     max_antal_ladd_kvartar: int = 40
     antal_kvartar_i_kalender: int = 108
+    min_soc: float = MIN_SOC
+    alla_tillgangliga_kvartar: bool = False
     dry_run: bool = False
 
     @property
@@ -58,6 +61,7 @@ def config_fran_miljo():
         calendar_id=calendar_id,
         max_antal_ladd_kvartar=int(os.getenv("MAX_ANTAL_LADD_KVARTAR", "40")),
         antal_kvartar_i_kalender=int(os.getenv("ANTAL_KVARTAR_I_KALENDER", "108")),
+        min_soc=float(os.getenv("MIN_SOC", str(MIN_SOC))),
         dry_run=os.getenv("DRY_RUN", "false").lower() == "true",
     )
 
@@ -220,8 +224,7 @@ def hamta_sensor_varde(config, sensor_id, namn):
         raise RuntimeError(f"Kunde inte läsa {namn} från Home Assistant: {e}") from e
 
 
-def soc_till_anvandbar_energi(soc):
-    """Omvandlar SOC till användbar batterienergi i kWh."""
+def _soc_till_total_energi(soc):
     begransad_soc = max(MIN_SOC, min(MAX_SOC, float(soc)))
     if begransad_soc <= 50.0:
         andel_till_50_procent = (begransad_soc - MIN_SOC) / 40.0
@@ -231,20 +234,34 @@ def soc_till_anvandbar_energi(soc):
     return 9.0 + andel_over_50_procent * 9.0
 
 
-def anvandbar_energi_till_soc(energi_kwh):
-    """Omvandlar användbar batterienergi i kWh till SOC i procent."""
+def _total_energi_till_soc(energi_kwh):
     begransad_energi = max(0.0, min(ANVANDBAR_ENERGIRANG_KWH, float(energi_kwh)))
     if begransad_energi <= 9.0:
         return MIN_SOC + (begransad_energi / 9.0) * 40.0
     return 50.0 + ((begransad_energi - 9.0) / 9.0) * 50.0
 
 
+def soc_till_anvandbar_energi(soc, min_soc=MIN_SOC):
+    """Beräknar energi ovanför vald SOC-reserv."""
+    soc = max(min_soc, min(MAX_SOC, float(soc)))
+    return max(0.0, _soc_till_total_energi(soc) - _soc_till_total_energi(min_soc))
+
+
+def anvandbar_energi_till_soc(energi_kwh, min_soc=MIN_SOC):
+    """Omvandlar användbar energi ovanför SOC-reserven till SOC."""
+    energi_vid_min_soc = _soc_till_total_energi(min_soc)
+    return _total_energi_till_soc(energi_kwh + energi_vid_min_soc)
+
+
 def energibehov_och_laddkvartar(
-    nuvarande_soc, dygnsmedel_nibe_kw, max_antal_ladd_kvartar
+    nuvarande_soc, dygnsmedel_nibe_kw, max_antal_ladd_kvartar, min_soc=MIN_SOC
 ):
     """Beräknar batteribehov och antal nödvändiga laddkvartar."""
-    aktuell_energi = soc_till_anvandbar_energi(nuvarande_soc)
-    behov_kwh = max(0.0, ANVANDBAR_ENERGIRANG_KWH - aktuell_energi)
+    aktuell_energi = soc_till_anvandbar_energi(nuvarande_soc, min_soc)
+    max_anvandbar_energi = (
+        ANVANDBAR_ENERGIRANG_KWH - _soc_till_total_energi(min_soc)
+    )
+    behov_kwh = max(0.0, max_anvandbar_energi - aktuell_energi)
     netto_laddeffekt_kw = (
         LADD_EFFEKT_KW - dygnsmedel_nibe_kw - BASLAST_KW
     )
@@ -265,6 +282,7 @@ def valj_batterikvartar(
     aktuell_energi_kwh,
     netto_laddeffekt_kw,
     forbrukning_kw,
+    max_anvandbar_energi,
 ):
     """Välj dyraste kvartarna som batteriet klarar med planerade laddningar."""
     ladd_tider = set(ladd_tider)
@@ -286,12 +304,12 @@ def valj_batterikvartar(
             tid = kvart["time_start"]
             if tid in ladd_tider:
                 energi_kwh = min(
-                    ANVANDBAR_ENERGIRANG_KWH,
+                    max_anvandbar_energi,
                     energi_kwh + max(0.0, netto_laddeffekt_kw) * 0.25,
                 )
             elif tid in provade_batterikvartar:
                 energi_kwh -= max(0.0, forbrukning_kw) * 0.25
-                if energi_kwh < 0:
+                if energi_kwh < -1e-9:
                     genomforbar = False
                     break
 
@@ -318,7 +336,11 @@ def optimera_och_skriv_till_ha(config=None):
             nuvarande_soc,
             dygnsmedel_nibe_kw,
             config.max_antal_ladd_kvartar,
+            config.min_soc,
         )
+    )
+    max_anvandbar_energi = (
+        ANVANDBAR_ENERGIRANG_KWH - _soc_till_total_energi(config.min_soc)
     )
     print(
         f"🔋 Användbar energi: {aktuell_energi:.2f} kWh, "
@@ -327,42 +349,62 @@ def optimera_och_skriv_till_ha(config=None):
     )
 
     # 2. Hämta all tillgänglig prisdata
-    pris_data = hamta_priser_for_datum(idag)
-    morgondagens_data = hamta_priser_for_datum(i_morgon)
-
-    if pris_data and morgondagens_data:
-        pris_data.extend(morgondagens_data)
-    elif not pris_data:
-        raise RuntimeError("Ingen prisdata tillgänglig för dagens datum.")
+    pris_data = (hamta_priser_for_datum(idag) or []) + (
+        hamta_priser_for_datum(i_morgon) or []
+    )
+    if not pris_data:
+        raise RuntimeError("Ingen prisdata tillgänglig för idag eller imorgon.")
 
     # 3. Definiera planeringsfönstret
     # Startar 30 minuter framåt och omfattar valt antal kvartar.
     nu = datetime.now()
     planering_start = nu + timedelta(minutes=30)
-    planering_slut = planering_start + timedelta(
-        minutes=15 * config.antal_kvartar_i_kalender
+    planering_slut = (
+        None
+        if config.alla_tillgangliga_kvartar
+        else planering_start
+        + timedelta(minutes=15 * config.antal_kvartar_i_kalender)
     )
 
-    print(
-        f"Planerar {config.antal_kvartar_i_kalender} kvartar mellan: "
-        f"{planering_start.strftime('%H:%M')} och "
-        f"{planering_slut.strftime('%H:%M')}"
-    )
+    if planering_slut:
+        print(
+            f"Planerar {config.antal_kvartar_i_kalender} kvartar mellan: "
+            f"{planering_start.strftime('%H:%M')} och "
+            f"{planering_slut.strftime('%H:%M')}"
+        )
+    else:
+        print("Planerar alla tillgängliga pris-kvartar.")
 
     planerade_kvartar = []
     for kvart in pris_data:
         kvart_start_dt = datetime.fromisoformat(kvart["time_start"])
         kvart_start_naive = kvart_start_dt.replace(tzinfo=None)
-        if planering_start <= kvart_start_naive < planering_slut:
+        if planering_start <= kvart_start_naive and (
+            planering_slut is None or kvart_start_naive < planering_slut
+        ):
             planerade_kvartar.append(kvart)
+    planerade_kvartar.sort(key=lambda kvart: kvart["time_start"])
 
     if not planerade_kvartar:
         raise RuntimeError("Inga pris-kvartar finns i planeringsfönstret.")
-    if len(planerade_kvartar) < config.antal_kvartar_i_kalender:
+    if (
+        not config.alla_tillgangliga_kvartar
+        and len(planerade_kvartar) < config.antal_kvartar_i_kalender
+    ):
         raise RuntimeError(
             f"Prisdata täcker bara {len(planerade_kvartar)} av "
             f"{config.antal_kvartar_i_kalender} planerade kvartar. "
             "Inga kalenderhändelser har ändrats."
+        )
+    if planering_slut is None:
+        planering_slut = (
+            datetime.fromisoformat(planerade_kvartar[-1]["time_start"])
+            .replace(tzinfo=None)
+            + timedelta(minutes=15)
+        )
+        print(
+            f"Planerar {len(planerade_kvartar)} kvartar fram till "
+            f"{planering_slut.strftime('%Y-%m-%d %H:%M')}."
         )
 
     if not config.dry_run:
@@ -387,6 +429,7 @@ def optimera_och_skriv_till_ha(config=None):
         aktuell_energi,
         netto_laddeffekt_kw,
         dygnsmedel_nibe_kw + BASLAST_KW,
+        max_anvandbar_energi,
     )
     print(f"🔋 Valda batterikvartar: {len(batteri_tider)}")
 
@@ -406,14 +449,14 @@ def optimera_och_skriv_till_ha(config=None):
                 "Hot water mode": "LUXURY",
             }
             uppskattad_soc = anvandbar_energi_till_soc(
-                uppskattad_energi_kwh
+                uppskattad_energi_kwh, config.min_soc
             )
             summary = (
                 f"⚡ LADDA {netto_laddeffekt_kw:.1f} kW"
                 f" - {pris_just_nu:.2f} ~{uppskattad_soc:.0f}%"
             )
             uppskattad_energi_kwh = min(
-                ANVANDBAR_ENERGIRANG_KWH,
+                max_anvandbar_energi,
                 uppskattad_energi_kwh + netto_laddeffekt_kw * 0.25,
             )
 
@@ -425,7 +468,7 @@ def optimera_och_skriv_till_ha(config=None):
                 "Hot water mode": "ECONOMY",
             }
             uppskattad_soc = anvandbar_energi_till_soc(
-                uppskattad_energi_kwh
+                uppskattad_energi_kwh, config.min_soc
             )
             summary = (
                 f"🔋 DRIFT (Batteri)"
@@ -445,7 +488,7 @@ def optimera_och_skriv_till_ha(config=None):
                 "Hot water mode": "ECONOMY",
             }
             uppskattad_soc = anvandbar_energi_till_soc(
-                uppskattad_energi_kwh
+                uppskattad_energi_kwh, config.min_soc
             )
             summary = (
                 f"⏸️ SPARA BATTERI"

@@ -16,11 +16,15 @@
     #message { min-height: 1.5rem; }
     pre { white-space: pre-wrap; overflow-wrap: anywhere; }
     .error { color: #c33; }
+    nav { display: flex; gap: 1rem; margin: 1rem 0; }
+    .checkbox { display: flex; align-items: center; gap: .6rem; }
+    .checkbox input { width: auto; }
   </style>
 </head>
 <body>
   <h1>Energikalender</h1>
   <p class="muted">Ställ in planeringen och skapa kalenderhändelser i Home Assistant.</p>
+  <nav><a href="/">Inställningar</a><a href="/calendar">Kommande bokningar</a></nav>
 
   <form id="token-form">
     <label for="api-token">Appens API-nyckel</label>
@@ -34,6 +38,12 @@
     <input id="max-charge" type="number" min="0" max="192" required>
     <label for="calendar-quarters">Antal kvartar i kalendern</label>
     <input id="calendar-quarters" type="number" min="1" max="192" required>
+    <label for="min-soc">Minsta batterinivå (SOC %)</label>
+    <input id="min-soc" type="number" min="10" max="95" step="0.1" required>
+    <label class="checkbox" for="all-quarters">
+      <input id="all-quarters" type="checkbox">
+      Alla tillgängliga kvartar
+    </label>
     <button type="submit">Spara inställningar</button>
     <button id="generate" type="button">Generera kalender</button>
   </form>
@@ -77,6 +87,9 @@
       const config = await api("/api/config");
       document.querySelector("#max-charge").value = config.max_antal_ladd_kvartar;
       document.querySelector("#calendar-quarters").value = config.antal_kvartar_i_kalender;
+      document.querySelector("#min-soc").value = config.min_soc;
+      document.querySelector("#all-quarters").checked = config.alla_tillgangliga_kvartar;
+      document.querySelector("#calendar-quarters").disabled = config.alla_tillgangliga_kvartar;
       tokenForm.hidden = true;
       settingsForm.hidden = false;
       message.textContent = "Ansluten.";
@@ -119,14 +132,21 @@
       try {
         const settings = {
           max_antal_ladd_kvartar: Number(document.querySelector("#max-charge").value),
-          antal_kvartar_i_kalender: Number(document.querySelector("#calendar-quarters").value)
+          antal_kvartar_i_kalender: Number(document.querySelector("#calendar-quarters").value),
+          min_soc: Number(document.querySelector("#min-soc").value),
+          alla_tillgangliga_kvartar: document.querySelector("#all-quarters").checked
         };
         await api("/api/config", { method: "PUT", body: JSON.stringify(settings) });
         message.textContent = "Inställningarna har sparats.";
         message.className = "";
+        document.querySelector("#calendar-quarters").disabled = settings.alla_tillgangliga_kvartar;
       } catch (error) {
         showError(error);
       }
+    });
+
+    document.querySelector("#all-quarters").addEventListener("change", (event) => {
+      document.querySelector("#calendar-quarters").disabled = event.target.checked;
     });
 
     document.querySelector("#generate").addEventListener("click", async () => {
