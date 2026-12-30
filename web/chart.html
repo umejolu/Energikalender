@@ -38,7 +38,35 @@
     .legend span { display: inline-flex; gap: .5rem; align-items: center; }
     .swatch { display: inline-block; width: 18px; height: 4px; border-radius: 5px; background: #4386d7; }
     .swatch.soc { background: #15a88a; }
-    canvas { display: block; width: 100%; height: 440px; }
+    .chart-wrap { position: relative; }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 440px;
+      touch-action: pan-y;
+      cursor: crosshair;
+    }
+    .chart-tooltip {
+      position: absolute;
+      z-index: 1;
+      display: grid;
+      gap: .3rem;
+      width: max-content;
+      max-width: 210px;
+      padding: .65rem .8rem;
+      border: 1px solid #ffffff30;
+      border-radius: 10px;
+      color: white;
+      background: #17243aee;
+      box-shadow: 0 5px 18px #17243a35;
+      font-size: .85rem;
+      pointer-events: none;
+    }
+    .chart-tooltip[hidden] { display: none; }
+    .tooltip-time { color: #d7e6fb; font-weight: 600; }
+    .tooltip-values { display: flex; gap: .75rem; white-space: nowrap; }
+    .tooltip-price { color: #91c2ff; }
+    .tooltip-soc { color: #71e1c4; }
     #message { min-height: 1.5rem; color: #64748b; }
     .error { color: #b42318 !important; }
     @media (max-width: 640px) {
@@ -46,6 +74,7 @@
       .card { padding: 1rem .5rem; }
       .heading { align-items: center; }
       canvas { height: 360px; }
+      .chart-tooltip { max-width: 185px; padding: .55rem .65rem; font-size: .78rem; }
     }
   </style>
 </head>
@@ -68,7 +97,21 @@
       <span><i class="swatch soc"></i> Beräknad SOC (%)</span>
     </div>
     <p id="message" role="status">Ange API-nyckeln på inställningssidan först.</p>
-    <canvas id="chart" aria-label="Diagram över elpris och beräknad batteriladdning"></canvas>
+    <div class="chart-wrap">
+      <canvas
+        id="chart"
+        tabindex="0"
+        aria-label="Diagram över elpris och beräknad batteriladdning. Peka, tryck eller använd piltangenterna för detaljer."
+        aria-describedby="chart-help"></canvas>
+      <div id="chart-tooltip" class="chart-tooltip" role="status" aria-live="polite" hidden>
+        <span id="tooltip-time" class="tooltip-time"></span>
+        <span class="tooltip-values">
+          <span class="tooltip-price">Pris <strong id="tooltip-price"></strong></span>
+          <span class="tooltip-soc">SOC <strong id="tooltip-soc"></strong></span>
+        </span>
+      </div>
+    </div>
+    <p id="chart-help">Håll fingret på eller tryck på en punkt för att se klockslag, pris och SOC.</p>
   </main>
   <script>
     const canvas = document.querySelector("#chart");
@@ -81,11 +124,12 @@
       day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"
     });
     let points = [];
+    let selectedIndex = -1;
 
     function drawChart() {
       if (!points.length) return;
       const bounds = canvas.getBoundingClientRect();
-      const width = Math.max(320, bounds.width);
+      const width = bounds.width;
       const height = bounds.height;
       const scale = window.devicePixelRatio || 1;
       canvas.width = Math.round(width * scale);
@@ -169,6 +213,27 @@
         context.fill();
       });
 
+      if (selectedIndex >= 0) {
+        const selected = points[selectedIndex];
+        const selectedX = x(selectedIndex);
+        const selectedSocY = socY(selected.estimated_soc);
+        context.beginPath();
+        context.strokeStyle = "#64748b";
+        context.lineWidth = 1;
+        context.setLineDash([4, 4]);
+        context.moveTo(selectedX, plot.top);
+        context.lineTo(selectedX, plot.bottom);
+        context.stroke();
+        context.setLineDash([]);
+        context.beginPath();
+        context.fillStyle = "#ffffff";
+        context.strokeStyle = "#087f69";
+        context.lineWidth = 3;
+        context.arc(selectedX, selectedSocY, 6, 0, Math.PI * 2);
+        context.fill();
+        context.stroke();
+      }
+
       const labelCount = Math.min(6, points.length);
       context.fillStyle = "#64748b";
       context.textAlign = "center";
@@ -177,6 +242,54 @@
         const index = Math.round(tick * (points.length - 1) / Math.max(1, labelCount - 1));
         context.fillText(timeFormat.format(new Date(points[index].time)), x(index), plot.bottom + 14);
       }
+      positionTooltip();
+    }
+
+    function selectPoint(index) {
+      if (index < 0 || index >= points.length) return;
+      selectedIndex = index;
+      const point = points[index];
+      document.querySelector("#tooltip-time").textContent =
+        new Intl.DateTimeFormat("sv-SE", {
+          weekday: "short", year: "numeric", month: "short",
+          day: "numeric", hour: "2-digit", minute: "2-digit"
+        }).format(new Date(point.time));
+      document.querySelector("#tooltip-price").textContent =
+        `${numberFormat.format(point.price)} kr/kWh`;
+      document.querySelector("#tooltip-soc").textContent =
+        `${numberFormat.format(point.estimated_soc)} %`;
+      document.querySelector("#chart-tooltip").hidden = false;
+      drawChart();
+    }
+
+    function positionTooltip() {
+      if (selectedIndex < 0 || !points.length) return;
+      const bounds = canvas.getBoundingClientRect();
+      const tooltip = document.querySelector("#chart-tooltip");
+      const plot = { left: 62, right: bounds.width - 62, top: 24, bottom: bounds.height - 52 };
+      const plotWidth = plot.right - plot.left;
+      const plotHeight = plot.bottom - plot.top;
+      const indexRatio = selectedIndex / Math.max(1, points.length - 1);
+      const pointX = plot.left + indexRatio * plotWidth;
+      const pointY = plot.bottom - points[selectedIndex].estimated_soc / 100 * plotHeight;
+      const tooltipBounds = tooltip.getBoundingClientRect();
+      const left = Math.min(
+        Math.max(8, pointX + 14),
+        bounds.width - tooltipBounds.width - 8
+      );
+      const top = Math.max(8, pointY - tooltipBounds.height - 12);
+      tooltip.style.left = `${left}px`;
+      tooltip.style.top = `${top}px`;
+    }
+
+    function pointIndexAt(event) {
+      const bounds = canvas.getBoundingClientRect();
+      const x = event.clientX - bounds.left;
+      const plotLeft = 62;
+      const plotRight = bounds.width - 62;
+      if (x < plotLeft || x > plotRight) return -1;
+      const ratio = (x - plotLeft) / (plotRight - plotLeft);
+      return Math.round(ratio * (points.length - 1));
     }
 
     async function loadChart() {
@@ -194,21 +307,47 @@
         });
         const result = await response.json();
         if (!response.ok) throw new Error(result.detail || `HTTP ${response.status}`);
+        if (!Array.isArray(result) || !result.length) {
+          throw new Error("Det finns inga kommande pris-kvartar att visa.");
+        }
         points = result;
+        selectedIndex = -1;
+        document.querySelector("#chart-tooltip").hidden = true;
         drawChart();
         const first = timeFormat.format(new Date(points[0].time));
         const last = timeFormat.format(new Date(points[points.length - 1].time));
         message.textContent = `${points.length} kvartar · ${first} – ${last}`;
       } catch (error) {
         points = [];
+        selectedIndex = -1;
+        document.querySelector("#chart-tooltip").hidden = true;
         context.clearRect(0, 0, canvas.width, canvas.height);
         message.textContent = error.message;
         message.className = "error";
       }
     }
 
+    canvas.addEventListener("pointerdown", (event) => {
+      if (points.length) selectPoint(pointIndexAt(event));
+    });
+    canvas.addEventListener("pointermove", (event) => {
+      if ((event.pointerType === "mouse" || event.buttons > 0) && points.length) {
+        selectPoint(pointIndexAt(event));
+      }
+    });
+    canvas.addEventListener("keydown", (event) => {
+      if (!points.length || !["ArrowLeft", "ArrowRight"].includes(event.key)) return;
+      event.preventDefault();
+      const next = selectedIndex < 0 ? 0 : selectedIndex;
+      selectPoint(Math.max(0, Math.min(points.length - 1,
+        next + (event.key === "ArrowRight" ? 1 : -1))));
+    });
+
     document.querySelector("#refresh").addEventListener("click", loadChart);
-    new ResizeObserver(drawChart).observe(canvas);
+    new ResizeObserver(() => {
+      drawChart();
+      positionTooltip();
+    }).observe(canvas);
     loadChart();
   </script>
 </body>
