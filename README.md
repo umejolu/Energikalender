@@ -14,6 +14,8 @@ Minsta SOC begränsas till 10–95 %, eftersom generatorns batterimodell använd
 den beräknade energin inte underskrider denna reserv. Med **Alla tillgängliga
 kvartar** planeras alla pris-kvartar som pris-API:t returnerar för idag och
 imorgon; om nästa dags priser ännu inte publicerats används bara dagens data.
+Planeringen kan även tidigarelägga laddning när priset stiger minst 25 % till
+nästa kvart, om batteriet har plats och maxantalet laddkvartar inte överskrids.
 
 ## Driftsätt på TrueNAS SCALE
 

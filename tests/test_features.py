@@ -72,6 +72,91 @@ class SocReserveTests(unittest.TestCase):
         self.assertEqual(output.getvalue().count("[TEST]"), len(prices))
         self.assertIn("- 1,00", output.getvalue())
 
+    def test_precharges_before_large_next_quarter_price_increase(self):
+        fixed_now = datetime.now().replace(second=0, microsecond=0)
+        prices = [
+            {"time_start": (fixed_now + timedelta(minutes=15 * index)).isoformat(),
+             "SEK_per_kWh": price}
+            for index, price in enumerate((0.77, 1.18, 0.20))
+        ]
+        config = main.GeneratorConfig(
+            ha_url="http://home-assistant",
+            ha_token="token",
+            calendar_id="calendar.energy",
+            max_antal_ladd_kvartar=2,
+            alla_tillgangliga_kvartar=True,
+        )
+
+        prognosis = main.berakna_prognos(
+            config,
+            prices,
+            nu=fixed_now,
+            planering_start=fixed_now,
+            aktuell_soc=95,
+            dygnsmedel_nibe_kw=1,
+            logga=False,
+        )
+
+        self.assertEqual(
+            [item["action"] for item in prognosis["items"]],
+            ["charge", "battery", "charge"],
+        )
+        self.assertIn("0,77", prognosis["items"][0]["summary"])
+
+    def test_precharge_trigger_uses_percentage_not_absolute_price_difference(self):
+        fixed_now = datetime.now().replace(second=0, microsecond=0)
+        prices = [
+            {"time_start": (fixed_now + timedelta(minutes=15 * index)).isoformat(),
+             "SEK_per_kWh": price}
+            for index, price in enumerate((0.20, 0.28, 0.05))
+        ]
+        config = main.GeneratorConfig(
+            ha_url="http://home-assistant",
+            ha_token="token",
+            calendar_id="calendar.energy",
+            max_antal_ladd_kvartar=2,
+            alla_tillgangliga_kvartar=True,
+        )
+
+        prognosis = main.berakna_prognos(
+            config,
+            prices,
+            nu=fixed_now,
+            planering_start=fixed_now,
+            aktuell_soc=95,
+            dygnsmedel_nibe_kw=1,
+            logga=False,
+        )
+
+        self.assertEqual(prognosis["items"][0]["action"], "charge")
+
+    def test_does_not_add_spike_charge_when_battery_is_full(self):
+        fixed_now = datetime.now().replace(second=0, microsecond=0)
+        prices = [
+            {"time_start": (fixed_now + timedelta(minutes=15 * index)).isoformat(),
+             "SEK_per_kWh": price}
+            for index, price in enumerate((0.77, 1.18))
+        ]
+        config = main.GeneratorConfig(
+            ha_url="http://home-assistant",
+            ha_token="token",
+            calendar_id="calendar.energy",
+            max_antal_ladd_kvartar=2,
+            alla_tillgangliga_kvartar=True,
+        )
+
+        prognosis = main.berakna_prognos(
+            config,
+            prices,
+            nu=fixed_now,
+            planering_start=fixed_now,
+            aktuell_soc=100,
+            dygnsmedel_nibe_kw=1,
+            logga=False,
+        )
+
+        self.assertNotEqual(prognosis["items"][0]["action"], "charge")
+
 
 class WebFeatureTests(unittest.TestCase):
     def setUp(self):

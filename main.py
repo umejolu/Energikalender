@@ -18,6 +18,7 @@ MIN_SOC = 10.0
 MAX_SOC = 100.0
 LADD_EFFEKT_KW = 12.0
 BASLAST_KW = 0.5
+FORLADDNING_PRISOKNING_PROCENT = 25.0
 
 @dataclass(frozen=True)
 class GeneratorConfig:
@@ -428,6 +429,59 @@ def berakna_prognos(
         dygnsmedel_nibe_kw + config.baslast_kw,
         max_anvandbar_energi,
     )
+    prishopp = []
+    for index, kvart in enumerate(planerade_kvartar[:-1]):
+        pris_nu = float(kvart["SEK_per_kWh"])
+        nasta_pris = float(planerade_kvartar[index + 1]["SEK_per_kWh"])
+        if pris_nu > 0:
+            prisokning_procent = (nasta_pris - pris_nu) / pris_nu * 100
+            if prisokning_procent >= FORLADDNING_PRISOKNING_PROCENT:
+                prishopp.append((prisokning_procent, index))
+    prishopp.sort(reverse=True)
+
+    for prisokning_procent, index in prishopp:
+        if netto_laddeffekt_kw <= 0:
+            break
+        kvart_tid = planerade_kvartar[index]["time_start"]
+        if kvart_tid in ladd_tider:
+            continue
+
+        energi_fore_kvart = aktuell_energi
+        for tidigare_kvart in planerade_kvartar[:index]:
+            tidigare_tid = tidigare_kvart["time_start"]
+            if tidigare_tid in ladd_tider:
+                energi_fore_kvart = min(
+                    max_anvandbar_energi,
+                    energi_fore_kvart + netto_laddeffekt_kw * 0.25,
+                )
+            elif tidigare_tid in batteri_tider:
+                energi_fore_kvart = max(
+                    0.0,
+                    energi_fore_kvart
+                    - (dygnsmedel_nibe_kw + config.baslast_kw) * 0.25,
+                )
+        if energi_fore_kvart >= max_anvandbar_energi - 1e-9:
+            continue
+
+        nasta_tid = planerade_kvartar[index + 1]["time_start"]
+        if nasta_tid in ladd_tider:
+            ladd_tider.remove(nasta_tid)
+        elif len(ladd_tider) >= config.max_antal_ladd_kvartar:
+            continue
+        ladd_tider.add(kvart_tid)
+        batteri_tider = valj_batterikvartar(
+            planerade_kvartar,
+            ladd_tider,
+            aktuell_energi,
+            netto_laddeffekt_kw,
+            dygnsmedel_nibe_kw + config.baslast_kw,
+            max_anvandbar_energi,
+        )
+        if logga:
+            print(
+                f"⚡ Förladdning före prisökning "
+                f"{format_svenskt_decimal(prisokning_procent, 1)} %."
+            )
 
     prognos = []
     uppskattad_energi_kwh = aktuell_energi
