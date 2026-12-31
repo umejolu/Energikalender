@@ -3,9 +3,12 @@ import os
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+import numpy as np
 import requests
 import websocket
 from dotenv import load_dotenv
+from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.sparse import coo_matrix
 
 load_dotenv()
 
@@ -18,7 +21,10 @@ MIN_SOC = 10.0
 MAX_SOC = 100.0
 LADD_EFFEKT_KW = 12.0
 BASLAST_KW = 0.5
-FORLADDNING_PRISOKNING_PROCENT = 25.0
+SLUT_SOC = 15.0
+BATTERI_VERKNINGSGRAD = 0.90
+RORLIG_NATAVGIFT_KR_PER_KWH = 0.10
+BATTERISLITAGE_KR_PER_KWH = 0.0
 
 @dataclass(frozen=True)
 class GeneratorConfig:
@@ -29,6 +35,10 @@ class GeneratorConfig:
     antal_kvartar_i_kalender: int = 108
     min_soc: float = MIN_SOC
     baslast_kw: float = BASLAST_KW
+    slut_soc: float = SLUT_SOC
+    batteri_verkningsgrad: float = BATTERI_VERKNINGSGRAD
+    rorlig_natavgift_kr_per_kwh: float = RORLIG_NATAVGIFT_KR_PER_KWH
+    batterislitage_kr_per_kwh: float = BATTERISLITAGE_KR_PER_KWH
     alla_tillgangliga_kvartar: bool = False
     dry_run: bool = False
 
@@ -45,16 +55,16 @@ def config_fran_miljo():
     ha_url = os.getenv("HA_URL")
     ha_token = os.getenv("HA_TOKEN")
     calendar_id = os.getenv("CALENDAR_ID")
-    saknade = [
-        namn
-        for namn, varde in (
-            ("HA_URL", ha_url),
-            ("HA_TOKEN", ha_token),
-            ("CALENDAR_ID", calendar_id),
-        )
-        if not varde
-    ]
-    if saknade:
+    if not ha_url or not ha_token or not calendar_id:
+        saknade = [
+            namn
+            for namn, varde in (
+                ("HA_URL", ha_url),
+                ("HA_TOKEN", ha_token),
+                ("CALENDAR_ID", calendar_id),
+            )
+            if not varde
+        ]
         raise RuntimeError(f"Saknar obligatoriska miljövariabler: {', '.join(saknade)}")
     return GeneratorConfig(
         ha_url=ha_url.rstrip("/"),
@@ -64,6 +74,22 @@ def config_fran_miljo():
         antal_kvartar_i_kalender=int(os.getenv("ANTAL_KVARTAR_I_KALENDER", "108")),
         min_soc=float(os.getenv("MIN_SOC", str(MIN_SOC))),
         baslast_kw=float(os.getenv("BASLAST_KW", str(BASLAST_KW))),
+        slut_soc=float(os.getenv("SLUT_SOC", str(SLUT_SOC))),
+        batteri_verkningsgrad=float(
+            os.getenv("BATTERI_VERKNINGSGRAD", str(BATTERI_VERKNINGSGRAD))
+        ),
+        rorlig_natavgift_kr_per_kwh=float(
+            os.getenv(
+                "RORLIG_NATAVGIFT_KR_PER_KWH",
+                str(RORLIG_NATAVGIFT_KR_PER_KWH),
+            )
+        ),
+        batterislitage_kr_per_kwh=float(
+            os.getenv(
+                "BATTERISLITAGE_KR_PER_KWH",
+                str(BATTERISLITAGE_KR_PER_KWH),
+            )
+        ),
         dry_run=os.getenv("DRY_RUN", "false").lower() == "true",
     )
 
@@ -338,6 +364,145 @@ def format_svenskt_decimal(varde, decimaler=2):
     return f"{varde:.{decimaler}f}".replace(".", ",")
 
 
+def _optimera_kvartarna_milp(
+    planerade_kvartar,
+    config,
+    aktuell_energi_kwh,
+    max_anvandbar_energi,
+    normal_last_kw,
+    netto_laddeffekt_kw,
+):
+    antal = len(planerade_kvartar)
+    charge_start = 0
+    discharge_start = antal
+    energy_start = 2 * antal
+    charge_mode_start = 3 * antal + 1
+    discharge_mode_start = 4 * antal + 1
+    variable_count = 5 * antal + 1
+
+    charge_cap_kwh = min(max(0.0, netto_laddeffekt_kw), LADD_EFFEKT_KW) * 0.25
+    discharge_cap_kwh = min(max(0.0, normal_last_kw), LADD_EFFEKT_KW) * 0.25
+    charge_efficiency = math.sqrt(config.batteri_verkningsgrad)
+    discharge_efficiency = math.sqrt(config.batteri_verkningsgrad)
+    initial_energy = max(0.0, min(max_anvandbar_energi, aktuell_energi_kwh))
+    terminal_energy = soc_till_anvandbar_energi(
+        max(config.min_soc, config.slut_soc),
+        config.min_soc,
+    )
+
+    objective = [0.0] * variable_count
+    lower_bounds = [0.0] * variable_count
+    upper_bounds = [math.inf] * variable_count
+    integrality = [0] * variable_count
+
+    for index, quarter in enumerate(planerade_kvartar):
+        total_price = (
+            float(quarter["SEK_per_kWh"])
+            + config.rorlig_natavgift_kr_per_kwh
+        )
+        objective[charge_start + index] = total_price
+        objective[discharge_start + index] = (
+            config.batterislitage_kr_per_kwh - total_price
+        )
+        upper_bounds[charge_start + index] = charge_cap_kwh
+        upper_bounds[discharge_start + index] = discharge_cap_kwh
+        upper_bounds[charge_mode_start + index] = 1.0
+        upper_bounds[discharge_mode_start + index] = 1.0
+        integrality[charge_mode_start + index] = 1
+        integrality[discharge_mode_start + index] = 1
+
+    for index in range(antal + 1):
+        upper_bounds[energy_start + index] = max_anvandbar_energi
+    lower_bounds[energy_start] = initial_energy
+    upper_bounds[energy_start] = initial_energy
+    lower_bounds[energy_start + antal] = min(
+        terminal_energy,
+        max_anvandbar_energi,
+    )
+
+    row_indices = []
+    column_indices = []
+    coefficients = []
+    constraint_lower = []
+    constraint_upper = []
+
+    def add_constraint(terms, lower=-math.inf, upper=math.inf):
+        row = len(constraint_lower)
+        for column, coefficient in terms:
+            row_indices.append(row)
+            column_indices.append(column)
+            coefficients.append(coefficient)
+        constraint_lower.append(lower)
+        constraint_upper.append(upper)
+
+    for index in range(antal):
+        charge_index = charge_start + index
+        discharge_index = discharge_start + index
+        energy_index = energy_start + index
+        charge_mode_index = charge_mode_start + index
+        discharge_mode_index = discharge_mode_start + index
+
+        add_constraint(
+            [
+                (energy_index + 1, 1.0),
+                (energy_index, -1.0),
+                (charge_index, -charge_efficiency),
+                (discharge_index, 1.0 / discharge_efficiency),
+            ],
+            lower=0.0,
+            upper=0.0,
+        )
+        add_constraint(
+            [(charge_index, 1.0), (charge_mode_index, -charge_cap_kwh)],
+            upper=0.0,
+        )
+        add_constraint(
+            [
+                (discharge_index, 1.0),
+                (discharge_mode_index, -discharge_cap_kwh),
+            ],
+            upper=0.0,
+        )
+        add_constraint(
+            [(charge_mode_index, 1.0), (discharge_mode_index, 1.0)],
+            upper=1.0,
+        )
+
+    add_constraint(
+        [
+            (charge_mode_start + index, 1.0)
+            for index in range(antal)
+        ],
+        upper=max(0, config.max_antal_ladd_kvartar),
+    )
+    matrix = coo_matrix(
+        (coefficients, (row_indices, column_indices)),
+        shape=(len(constraint_lower), variable_count),
+    ).tocsc()
+    # SciPy accepts array-like bounds here; its bundled signatures narrow them to scalars.
+    result = milp(
+        objective,
+        integrality=integrality,
+        bounds=Bounds(
+            np.asarray(lower_bounds),  # pyright: ignore[reportArgumentType]
+            np.asarray(upper_bounds),  # pyright: ignore[reportArgumentType]
+        ),
+        constraints=LinearConstraint(
+            matrix,
+            np.asarray(constraint_lower),  # pyright: ignore[reportArgumentType]
+            np.asarray(constraint_upper),  # pyright: ignore[reportArgumentType]
+        ),
+        options={"mip_rel_gap": 0.0},
+    )
+    if not result.success or result.x is None:
+        raise RuntimeError(f"Kostnadsoptimeringen misslyckades: {result.message}")
+
+    charge = result.x[charge_start:discharge_start]
+    discharge = result.x[discharge_start:energy_start]
+    energy = result.x[energy_start : energy_start + antal + 1]
+    return charge, discharge, energy
+
+
 def berakna_prognos(
     config,
     pris_data,
@@ -358,7 +523,7 @@ def berakna_prognos(
             "Dygnsmedel NIBE",
         )
 
-    aktuell_energi, behov_kwh, netto_laddeffekt_kw, laddkvartar = (
+    aktuell_energi, behov_kwh, netto_laddeffekt_kw, _ = (
         energibehov_och_laddkvartar(
             aktuell_soc,
             dygnsmedel_nibe_kw,
@@ -415,83 +580,54 @@ def berakna_prognos(
             f"{slut.strftime('%Y-%m-%d %H:%M')}."
         )
 
-    ladd_tider = {
-        kvart["time_start"]
-        for kvart in sorted(planerade_kvartar, key=lambda item: item["SEK_per_kWh"])[
-            :laddkvartar
-        ]
-    }
-    batteri_tider = valj_batterikvartar(
-        planerade_kvartar,
-        ladd_tider,
-        aktuell_energi,
-        netto_laddeffekt_kw,
-        dygnsmedel_nibe_kw + config.baslast_kw,
-        max_anvandbar_energi,
+    if not 0 < config.batteri_verkningsgrad <= 1:
+        raise ValueError("Rundverkningsgraden måste vara större än 0 och högst 1.")
+    if config.rorlig_natavgift_kr_per_kwh < 0:
+        raise ValueError("Rörlig nätavgift får inte vara negativ.")
+    if config.batterislitage_kr_per_kwh < 0:
+        raise ValueError("Batterislitagekostnad får inte vara negativ.")
+    if max_anvandbar_energi < 0:
+        raise ValueError("Minsta SOC ligger över batteriets modellerade maxkapacitet.")
+    min_slutenergi = soc_till_anvandbar_energi(
+        max(config.min_soc, config.slut_soc),
+        config.min_soc,
     )
-    prishopp = []
-    for index, kvart in enumerate(planerade_kvartar[:-1]):
-        pris_nu = float(kvart["SEK_per_kWh"])
-        nasta_pris = float(planerade_kvartar[index + 1]["SEK_per_kWh"])
-        if pris_nu > 0:
-            prisokning_procent = (nasta_pris - pris_nu) / pris_nu * 100
-            if prisokning_procent >= FORLADDNING_PRISOKNING_PROCENT:
-                prishopp.append((prisokning_procent, index))
-    prishopp.sort(reverse=True)
+    if min_slutenergi > max_anvandbar_energi + 1e-9:
+        raise ValueError("Mål-SOC vid periodens slut överstiger batteriets maxkapacitet.")
 
-    for prisokning_procent, index in prishopp:
-        if netto_laddeffekt_kw <= 0:
-            break
-        kvart_tid = planerade_kvartar[index]["time_start"]
-        if kvart_tid in ladd_tider:
-            continue
-
-        energi_fore_kvart = aktuell_energi
-        for tidigare_kvart in planerade_kvartar[:index]:
-            tidigare_tid = tidigare_kvart["time_start"]
-            if tidigare_tid in ladd_tider:
-                energi_fore_kvart = min(
-                    max_anvandbar_energi,
-                    energi_fore_kvart + netto_laddeffekt_kw * 0.25,
-                )
-            elif tidigare_tid in batteri_tider:
-                energi_fore_kvart = max(
-                    0.0,
-                    energi_fore_kvart
-                    - (dygnsmedel_nibe_kw + config.baslast_kw) * 0.25,
-                )
-        if energi_fore_kvart >= max_anvandbar_energi - 1e-9:
-            continue
-
-        nasta_tid = planerade_kvartar[index + 1]["time_start"]
-        if nasta_tid in ladd_tider:
-            ladd_tider.remove(nasta_tid)
-        elif len(ladd_tider) >= config.max_antal_ladd_kvartar:
-            continue
-        ladd_tider.add(kvart_tid)
-        batteri_tider = valj_batterikvartar(
-            planerade_kvartar,
-            ladd_tider,
-            aktuell_energi,
-            netto_laddeffekt_kw,
-            dygnsmedel_nibe_kw + config.baslast_kw,
-            max_anvandbar_energi,
-        )
-        if logga:
-            print(
-                f"⚡ Förladdning före prisökning "
-                f"{format_svenskt_decimal(prisokning_procent, 1)} %."
-            )
+    normal_last_kw = max(0.0, dygnsmedel_nibe_kw + config.baslast_kw)
+    charge, discharge, energy = _optimera_kvartarna_milp(
+        planerade_kvartar,
+        config,
+        aktuell_energi,
+        max_anvandbar_energi,
+        normal_last_kw,
+        netto_laddeffekt_kw,
+    )
 
     prognos = []
-    uppskattad_energi_kwh = aktuell_energi
-    for kvart in planerade_kvartar:
+    total_cost = 0.0
+    normal_last_kwh = normal_last_kw * 0.25
+    for index, kvart in enumerate(planerade_kvartar):
         kvart_start = datetime.fromisoformat(kvart["time_start"])
         pris = float(kvart["SEK_per_kWh"])
-        uppskattad_soc = anvandbar_energi_till_soc(
-            uppskattad_energi_kwh, config.min_soc
+        charge_kwh = max(0.0, float(charge[index]))
+        discharge_kwh = max(0.0, float(discharge[index]))
+        current_soc = anvandbar_energi_till_soc(
+            float(energy[index]),
+            config.min_soc,
         )
-        if kvart["time_start"] in ladd_tider:
+        estimated_soc = anvandbar_energi_till_soc(
+            float(energy[index + 1]),
+            config.min_soc,
+        )
+        kvartkostnad = (
+            (pris + config.rorlig_natavgift_kr_per_kwh)
+            * (normal_last_kwh + charge_kwh - discharge_kwh)
+            + config.batterislitage_kr_per_kwh * discharge_kwh
+        )
+        total_cost += kvartkostnad
+        if charge_kwh > 1e-7:
             action = "charge"
             description = {
                 "Source": "Energikalender",
@@ -500,15 +636,11 @@ def berakna_prognos(
                 "Hot water mode": "LUXURY",
             }
             summary = (
-                f"⚡ LADDA {format_svenskt_decimal(netto_laddeffekt_kw, 1)} kW"
+                f"⚡ LADDA {format_svenskt_decimal(charge_kwh / 0.25, 1)} kW"
                 f" - {format_svenskt_decimal(pris)} "
-                f"~{uppskattad_soc:.0f}%"
+                f"~{current_soc:.0f}%"
             )
-            uppskattad_energi_kwh = min(
-                max_anvandbar_energi,
-                uppskattad_energi_kwh + netto_laddeffekt_kw * 0.25,
-            )
-        elif kvart["time_start"] in batteri_tider:
+        elif discharge_kwh > 1e-7:
             action = "battery"
             description = {
                 "Source": "Energikalender",
@@ -518,12 +650,7 @@ def berakna_prognos(
             }
             summary = (
                 f"🔋 DRIFT (Batteri) - {format_svenskt_decimal(pris)} "
-                f"~{uppskattad_soc:.0f}%"
-            )
-            uppskattad_energi_kwh = max(
-                0.0,
-                uppskattad_energi_kwh
-                - (dygnsmedel_nibe_kw + config.baslast_kw) * 0.25,
+                f"~{current_soc:.0f}%"
             )
         else:
             action = "save"
@@ -535,25 +662,34 @@ def berakna_prognos(
             }
             summary = (
                 f"⏸️ SPARA BATTERI - {format_svenskt_decimal(pris)} "
-                f"~{uppskattad_soc:.0f}%"
+                f"~{current_soc:.0f}%"
             )
 
         prognos.append(
             {
                 "time_start": kvart_start.isoformat(),
                 "price": pris,
-                "estimated_soc": uppskattad_soc,
+
                 "action": action,
                 "summary": summary,
                 "description": description,
                 "start": kvart_start,
                 "end": kvart_start + timedelta(minutes=15),
+                "estimated_cost": kvartkostnad,
+                "estimated_soc": estimated_soc,
             }
         )
 
     if logga:
-        print(f"⚡ Valda laddkvartar: {len(ladd_tider)}")
-        print(f"🔋 Valda batterikvartar: {len(batteri_tider)}")
+        print(
+            f"⚡ Valda laddkvartar: "
+            f"{sum(item['action'] == 'charge' for item in prognos)}"
+        )
+        print(
+            f"🔋 Valda batterikvartar: "
+            f"{sum(item['action'] == 'battery' for item in prognos)}"
+        )
+        print(f"💰 Beräknad rörlig kostnad: {format_svenskt_decimal(total_cost)} kr")
     return {"items": prognos, "start": start, "end": slut}
 
 

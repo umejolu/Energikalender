@@ -25,10 +25,16 @@ APP_DATA_DIR = Path(os.getenv("APP_DATA_DIR", "data"))
 CONFIG_FILE = APP_DATA_DIR / "settings.json"
 WEB_DIR = Path(__file__).parent / "web"
 DEFAULT_SETTINGS = {
+    "slut_soc": float(os.getenv("SLUT_SOC", "15")),
     "max_antal_ladd_kvartar": int(os.getenv("MAX_ANTAL_LADD_KVARTAR", "40")),
     "antal_kvartar_i_kalender": int(os.getenv("ANTAL_KVARTAR_I_KALENDER", "108")),
     "min_soc": float(os.getenv("MIN_SOC", "10")),
     "baslast_kw": float(os.getenv("BASLAST_KW", "0.5")),
+    "batteri_verkningsgrad": float(os.getenv("BATTERI_VERKNINGSGRAD", "0.90")),
+    "rorlig_natavgift_kr_per_kwh": float(
+        os.getenv("RORLIG_NATAVGIFT_KR_PER_KWH", "0.10")
+    ),
+    "batterislitage_kr_per_kwh": float(os.getenv("BATTERISLITAGE_KR_PER_KWH", "0")),
     "alla_tillgangliga_kvartar": False,
 }
 PRICE_IN_SUMMARY = re.compile(r"\s-\s(-?\d+(?:[.,]\d+)?)\s~")
@@ -48,10 +54,14 @@ job = {
 class SettingsUpdate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    slut_soc: float = Field(default=15, ge=10, le=95)
     max_antal_ladd_kvartar: int = Field(default=40, ge=0, le=192)
     antal_kvartar_i_kalender: int = Field(default=108, ge=1, le=192)
     min_soc: float = Field(default=10, ge=10, le=95)
     baslast_kw: float = Field(default=0.5, ge=0, le=20)
+    batteri_verkningsgrad: float = Field(default=0.90, gt=0, le=1)
+    rorlig_natavgift_kr_per_kwh: float = Field(default=0.10, ge=0, le=10)
+    batterislitage_kr_per_kwh: float = Field(default=0, ge=0, le=100)
     alla_tillgangliga_kvartar: bool = False
 
 
@@ -101,10 +111,16 @@ def run_generator(settings):
             base_config = config_fran_miljo()
             generator_config = replace(
                 base_config,
+                slut_soc=settings["slut_soc"],
                 max_antal_ladd_kvartar=settings["max_antal_ladd_kvartar"],
                 antal_kvartar_i_kalender=settings["antal_kvartar_i_kalender"],
                 min_soc=settings["min_soc"],
                 baslast_kw=settings["baslast_kw"],
+                batteri_verkningsgrad=settings["batteri_verkningsgrad"],
+                rorlig_natavgift_kr_per_kwh=settings[
+                    "rorlig_natavgift_kr_per_kwh"
+                ],
+                batterislitage_kr_per_kwh=settings["batterislitage_kr_per_kwh"],
                 alla_tillgangliga_kvartar=settings["alla_tillgangliga_kvartar"],
             )
             optimera_och_skriv_till_ha(generator_config)
@@ -215,10 +231,16 @@ def get_chart_data():
         settings = read_settings()
         config = replace(
             config_fran_miljo(),
+            slut_soc=settings["slut_soc"],
             max_antal_ladd_kvartar=settings["max_antal_ladd_kvartar"],
             antal_kvartar_i_kalender=settings["antal_kvartar_i_kalender"],
             min_soc=settings["min_soc"],
             baslast_kw=settings["baslast_kw"],
+            batteri_verkningsgrad=settings["batteri_verkningsgrad"],
+            rorlig_natavgift_kr_per_kwh=settings[
+                "rorlig_natavgift_kr_per_kwh"
+            ],
+            batterislitage_kr_per_kwh=settings["batterislitage_kr_per_kwh"],
             alla_tillgangliga_kvartar=True,
         )
         prognosis = berakna_prognos(
@@ -238,6 +260,7 @@ def get_chart_data():
             "price": item["price"],
             "estimated_soc": item["estimated_soc"],
             "action": item["action"],
+            "estimated_cost": item["estimated_cost"],
         }
         for item in prognosis["items"]
     ]

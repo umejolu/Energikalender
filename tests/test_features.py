@@ -72,12 +72,12 @@ class SocReserveTests(unittest.TestCase):
         self.assertEqual(output.getvalue().count("[TEST]"), len(prices))
         self.assertIn("- 1,00", output.getvalue())
 
-    def test_precharges_before_large_next_quarter_price_increase(self):
+    def test_optimizer_uses_two_profitable_charge_and_discharge_cycles(self):
         fixed_now = datetime.now().replace(second=0, microsecond=0)
         prices = [
             {"time_start": (fixed_now + timedelta(minutes=15 * index)).isoformat(),
              "SEK_per_kWh": price}
-            for index, price in enumerate((0.77, 1.18, 0.20))
+            for index, price in enumerate((0.10, 1.00, 0.10, 1.00))
         ]
         config = main.GeneratorConfig(
             ha_url="http://home-assistant",
@@ -85,6 +85,8 @@ class SocReserveTests(unittest.TestCase):
             calendar_id="calendar.energy",
             max_antal_ladd_kvartar=2,
             alla_tillgangliga_kvartar=True,
+            slut_soc=10,
+            baslast_kw=0,
         )
 
         prognosis = main.berakna_prognos(
@@ -92,30 +94,32 @@ class SocReserveTests(unittest.TestCase):
             prices,
             nu=fixed_now,
             planering_start=fixed_now,
-            aktuell_soc=95,
-            dygnsmedel_nibe_kw=1,
+            aktuell_soc=10,
+            dygnsmedel_nibe_kw=4,
             logga=False,
         )
 
         self.assertEqual(
             [item["action"] for item in prognosis["items"]],
-            ["charge", "battery", "charge"],
+            ["charge", "battery", "charge", "battery"],
         )
-        self.assertIn("0,77", prognosis["items"][0]["summary"])
 
-    def test_precharge_trigger_uses_percentage_not_absolute_price_difference(self):
+    def test_optimizer_does_not_charge_when_fees_and_wear_exceed_savings(self):
         fixed_now = datetime.now().replace(second=0, microsecond=0)
         prices = [
             {"time_start": (fixed_now + timedelta(minutes=15 * index)).isoformat(),
              "SEK_per_kWh": price}
-            for index, price in enumerate((0.20, 0.28, 0.05))
+            for index, price in enumerate((0.50, 0.60))
         ]
         config = main.GeneratorConfig(
             ha_url="http://home-assistant",
             ha_token="token",
             calendar_id="calendar.energy",
-            max_antal_ladd_kvartar=2,
+            max_antal_ladd_kvartar=1,
             alla_tillgangliga_kvartar=True,
+            slut_soc=10,
+            baslast_kw=0,
+            batterislitage_kr_per_kwh=0.10,
         )
 
         prognosis = main.berakna_prognos(
@@ -123,26 +127,31 @@ class SocReserveTests(unittest.TestCase):
             prices,
             nu=fixed_now,
             planering_start=fixed_now,
-            aktuell_soc=95,
-            dygnsmedel_nibe_kw=1,
+            aktuell_soc=10,
+            dygnsmedel_nibe_kw=4,
             logga=False,
         )
 
-        self.assertEqual(prognosis["items"][0]["action"], "charge")
+        self.assertEqual(
+            [item["action"] for item in prognosis["items"]],
+            ["save", "save"],
+        )
 
-    def test_does_not_add_spike_charge_when_battery_is_full(self):
+    def test_optimizer_respects_charge_quarter_limit(self):
         fixed_now = datetime.now().replace(second=0, microsecond=0)
         prices = [
             {"time_start": (fixed_now + timedelta(minutes=15 * index)).isoformat(),
              "SEK_per_kWh": price}
-            for index, price in enumerate((0.77, 1.18))
+            for index, price in enumerate((0.10, 1.00, 0.10, 1.00))
         ]
         config = main.GeneratorConfig(
             ha_url="http://home-assistant",
             ha_token="token",
             calendar_id="calendar.energy",
-            max_antal_ladd_kvartar=2,
+            max_antal_ladd_kvartar=1,
             alla_tillgangliga_kvartar=True,
+            slut_soc=10,
+            baslast_kw=0,
         )
 
         prognosis = main.berakna_prognos(
@@ -150,12 +159,44 @@ class SocReserveTests(unittest.TestCase):
             prices,
             nu=fixed_now,
             planering_start=fixed_now,
-            aktuell_soc=100,
-            dygnsmedel_nibe_kw=1,
+            aktuell_soc=10,
+            dygnsmedel_nibe_kw=4,
             logga=False,
         )
 
-        self.assertNotEqual(prognosis["items"][0]["action"], "charge")
+        actions = [item["action"] for item in prognosis["items"]]
+        self.assertEqual(actions.count("charge"), 1)
+        self.assertEqual(actions[1], "battery")
+
+    def test_optimizer_meets_configured_terminal_soc(self):
+        fixed_now = datetime.now().replace(second=0, microsecond=0)
+        prices = [
+            {
+                "time_start": fixed_now.isoformat(),
+                "SEK_per_kWh": 1.0,
+            }
+        ]
+        config = main.GeneratorConfig(
+            ha_url="http://home-assistant",
+            ha_token="token",
+            calendar_id="calendar.energy",
+            max_antal_ladd_kvartar=1,
+            alla_tillgangliga_kvartar=True,
+            slut_soc=15,
+            baslast_kw=0,
+        )
+
+        prognosis = main.berakna_prognos(
+            config,
+            prices,
+            nu=fixed_now,
+            planering_start=fixed_now,
+            aktuell_soc=10,
+            dygnsmedel_nibe_kw=4,
+            logga=False,
+        )
+
+        self.assertGreaterEqual(prognosis["items"][-1]["estimated_soc"], 15)
 
 
 class WebFeatureTests(unittest.TestCase):
@@ -193,13 +234,21 @@ class WebFeatureTests(unittest.TestCase):
                 "max_antal_ladd_kvartar": 40,
                 "antal_kvartar_i_kalender": 108,
                 "min_soc": 25,
+                "slut_soc": 30,
                 "baslast_kw": 0.8,
+                "batteri_verkningsgrad": 0.88,
+                "rorlig_natavgift_kr_per_kwh": 0.65,
+                "batterislitage_kr_per_kwh": 0.02,
                 "alla_tillgangliga_kvartar": True,
             }
         )
         web_app.update_config(settings)
         self.assertEqual(web_app.get_config()["min_soc"], 25)
+        self.assertEqual(web_app.get_config()["slut_soc"], 30)
         self.assertEqual(web_app.get_config()["baslast_kw"], 0.8)
+        self.assertEqual(web_app.get_config()["batteri_verkningsgrad"], 0.88)
+        self.assertEqual(web_app.get_config()["rorlig_natavgift_kr_per_kwh"], 0.65)
+        self.assertEqual(web_app.get_config()["batterislitage_kr_per_kwh"], 0.02)
         self.assertTrue(web_app.get_config()["alla_tillgangliga_kvartar"])
 
     def test_calendar_events_include_price_from_generated_summary(self):
@@ -229,6 +278,10 @@ class WebFeatureTests(unittest.TestCase):
                 antal_kvartar_i_kalender=108,
                 min_soc=20,
                 baslast_kw=0.8,
+                slut_soc=18,
+                batteri_verkningsgrad=0.88,
+                rorlig_natavgift_kr_per_kwh=0.65,
+                batterislitage_kr_per_kwh=0.02,
                 alla_tillgangliga_kvartar=False,
             )
         )
@@ -237,6 +290,7 @@ class WebFeatureTests(unittest.TestCase):
             "price": 1.25,
             "estimated_soc": 64.0,
             "action": "battery",
+            "estimated_cost": 0.42,
         }
         with (
             patch.object(web_app, "hamta_tillganglig_prisdata", return_value=[]),
@@ -249,8 +303,13 @@ class WebFeatureTests(unittest.TestCase):
             result = web_app.get_chart_data()
         self.assertEqual(result[0]["price"], 1.25)
         self.assertEqual(result[0]["estimated_soc"], 64.0)
+        self.assertEqual(result[0]["estimated_cost"], 0.42)
         chart_config = forecast_mock.call_args.args[0]
         self.assertEqual(chart_config.baslast_kw, 0.8)
+        self.assertEqual(chart_config.slut_soc, 18)
+        self.assertEqual(chart_config.batteri_verkningsgrad, 0.88)
+        self.assertEqual(chart_config.rorlig_natavgift_kr_per_kwh, 0.65)
+        self.assertEqual(chart_config.batterislitage_kr_per_kwh, 0.02)
         self.assertTrue(chart_config.alla_tillgangliga_kvartar)
 
 

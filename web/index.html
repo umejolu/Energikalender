@@ -44,8 +44,16 @@
     <input id="calendar-quarters" type="number" min="1" max="192" required>
     <label for="min-soc">Minsta batterinivå (SOC %)</label>
     <input id="min-soc" type="number" min="10" max="95" step="0.1" required>
+    <label for="end-soc">Mål-SOC vid periodens slut (%)</label>
+    <input id="end-soc" type="number" min="10" max="95" step="0.1" required>
     <label for="baseload">Baslast (kW)</label>
     <input id="baseload" type="number" min="0" max="20" step="0.1" required>
+    <label for="efficiency">Batteriets rundverkningsgrad (%)</label>
+    <input id="efficiency" type="number" min="1" max="100" step="1" required>
+    <label for="grid-fee">Rörlig nätavgift inklusive skatt (kr/kWh)</label>
+    <input id="grid-fee" type="number" min="0" max="10" step="0.01" required>
+    <label for="battery-wear">Batterislitage (kr per urladdad kWh)</label>
+    <input id="battery-wear" type="number" min="0" max="100" step="0.01" required>
     <label class="checkbox" for="all-quarters">
       <input id="all-quarters" type="checkbox">
       Alla tillgängliga kvartar
@@ -94,7 +102,11 @@
       document.querySelector("#max-charge").value = config.max_antal_ladd_kvartar;
       document.querySelector("#calendar-quarters").value = config.antal_kvartar_i_kalender;
       document.querySelector("#min-soc").value = config.min_soc;
+      document.querySelector("#end-soc").value = config.slut_soc;
       document.querySelector("#baseload").value = config.baslast_kw;
+      document.querySelector("#efficiency").value = config.batteri_verkningsgrad * 100;
+      document.querySelector("#grid-fee").value = config.rorlig_natavgift_kr_per_kwh;
+      document.querySelector("#battery-wear").value = config.batterislitage_kr_per_kwh;
       document.querySelector("#all-quarters").checked = config.alla_tillgangliga_kvartar;
       document.querySelector("#calendar-quarters").disabled = config.alla_tillgangliga_kvartar;
       tokenForm.hidden = true;
@@ -141,7 +153,11 @@
           max_antal_ladd_kvartar: Number(document.querySelector("#max-charge").value),
           antal_kvartar_i_kalender: Number(document.querySelector("#calendar-quarters").value),
           min_soc: Number(document.querySelector("#min-soc").value),
+          slut_soc: Number(document.querySelector("#end-soc").value),
           baslast_kw: Number(document.querySelector("#baseload").value),
+          batteri_verkningsgrad: Number(document.querySelector("#efficiency").value) / 100,
+          rorlig_natavgift_kr_per_kwh: Number(document.querySelector("#grid-fee").value),
+          batterislitage_kr_per_kwh: Number(document.querySelector("#battery-wear").value),
           alla_tillgangliga_kvartar: document.querySelector("#all-quarters").checked
         };
         await api("/api/config", { method: "PUT", body: JSON.stringify(settings) });

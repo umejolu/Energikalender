@@ -1,22 +1,26 @@
 # Energikalender
 
 Energikalendern kan köras som webbapp. Webbgränssnittet låter dig ändra
-`MAX_ANTAL_LADD_KVARTAR`, `ANTAL_KVARTAR_I_KALENDER`, minsta SOC och baslast,
-välja alla tillgängliga pris-kvartar och starta kalendergenerering i
-Home Assistant. Sidan
-**Kommande bokningar** listar starttid, pris och kalenderhändelsens rubrik för
-de kommande 30 dagarna. Sidan **Pris och SOC** visar tillgängliga elpriser och
-en beräknad SOC-prognos med dubbla Y-axlar. Inställningarna sparas i
-`/data/settings.json` i containern.
+`MAX_ANTAL_LADD_KVARTAR`, `ANTAL_KVARTAR_I_KALENDER`, minsta SOC, mål-SOC vid
+periodens slut, baslast, batteriverkningsgrad, rörlig nätavgift och slitagekostnad.
+Kalenderplaneringen använder en MILP-optimerare för att minimera den beräknade
+rörliga elkostnaden över hela planeringsperioden. Sidan **Kommande bokningar**
+listar starttid, pris och kalenderhändelsens rubrik för de kommande 30 dagarna.
+Sidan **Pris och SOC** visar tillgängliga elpriser och en beräknad SOC-prognos
+med dubbla Y-axlar. Inställningarna sparas i `/data/settings.json` i containern.
+
+Optimeraren använder aktuell SOC som startenergi, en konstant last baserad på
+NIBE-dygnsmedel plus baslast, 12 kW som maximal totaleffekt och det angivna
+mål-SOC:t som lägsta tillåtna SOC efter sista kvarten. Rundverkningsgraden
+fördelas symmetriskt på laddning och urladdning. Nätavgift läggs på importerad
+energi; slitagekostnaden appliceras på urladdad batterienergi. Fasta avgifter
+ingår inte.
 
 Minsta SOC begränsas till 10–95 %, eftersom generatorns batterimodell använder
 10 % som lägsta modellerade laddnivå. Generatorn planerar batteridrift bara när
 den beräknade energin inte underskrider denna reserv. Med **Alla tillgängliga
 kvartar** planeras alla pris-kvartar som pris-API:t returnerar för idag och
 imorgon; om nästa dags priser ännu inte publicerats används bara dagens data.
-Planeringen kan även tidigarelägga laddning när priset stiger minst 25 % till
-nästa kvart, om batteriet har plats och maxantalet laddkvartar inte överskrids.
-
 ## Driftsätt på TrueNAS SCALE
 
 Bygg och starta appen från katalogen som innehåller projektet med Docker Compose
@@ -47,7 +51,8 @@ Obligatoriska miljövariabler:
 Valfria variabler: `APP_PORT` (standard `8000`) och `PRISOMRADE` (standard
 `SE2`). För direkt körning av generatorn stöds även
 `MAX_ANTAL_LADD_KVARTAR`, `ANTAL_KVARTAR_I_KALENDER`, `MIN_SOC`,
-`BASLAST_KW` och `DRY_RUN`.
+`SLUT_SOC`, `BASLAST_KW`, `BATTERI_VERKNINGSGRAD`,
+`RORLIG_NATAVGIFT_KR_PER_KWH`, `BATTERISLITAGE_KR_PER_KWH` och `DRY_RUN`.
 
 ## Home Assistant-styrning
 
