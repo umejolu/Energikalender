@@ -4,3 +4,4 @@ websocket-client
 fastapi
 uvicorn
 scipy>=1.9
+tzdata

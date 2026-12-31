@@ -44,8 +44,38 @@ class SocReserveTests(unittest.TestCase):
 
                 self.assertEqual(
                     prognosis["start"],
-                    datetime.fromisoformat(f"2026-12-31T{expected_time}:00"),
+                    datetime.fromisoformat(
+                        f"2026-12-31T{expected_time}:00"
+                    ).replace(tzinfo=main.STOCKHOLM_TZ),
                 )
+
+    def test_utc_server_time_is_converted_to_stockholm_before_planning(self):
+        prices = [
+            {"time_start": f"2026-12-31T{time}:00+01:00", "SEK_per_kWh": 1.0}
+            for time in ("18:00", "18:45", "19:00", "19:15")
+        ]
+        config = main.GeneratorConfig(
+            ha_url="http://home-assistant",
+            ha_token="token",
+            calendar_id="calendar.energy",
+            alla_tillgangliga_kvartar=True,
+            slut_soc=10,
+            baslast_kw=0,
+        )
+
+        prognosis = main.berakna_prognos(
+            config,
+            prices,
+            nu=datetime.fromisoformat("2026-12-31T17:48:00+00:00"),
+            aktuell_soc=10,
+            dygnsmedel_nibe_kw=0,
+            logga=False,
+        )
+
+        self.assertEqual(
+            prognosis["items"][0]["time_start"],
+            "2026-12-31T19:00:00+01:00",
+        )
 
     def test_base_load_changes_charge_power_calculation(self):
         low_baseload = main.energibehov_och_laddkvartar(10, 1, 40, baslast_kw=0.5)

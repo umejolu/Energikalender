@@ -2,16 +2,18 @@ import json
 import os
 import math
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import numpy as np
 import requests
 import websocket
 from dotenv import load_dotenv
 from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse import coo_matrix
+from zoneinfo import ZoneInfo
 
 load_dotenv()
 
+STOCKHOLM_TZ = ZoneInfo("Europe/Stockholm")
 PRISOMRADE = os.getenv("PRISOMRADE", "SE2")
 SOC_SENSOR_ID = "sensor.ferroamp_energy_hub_state_of_charge"
 DYGNSMEDEL_NIBE_SENSOR_ID = "sensor.dygnsmedel_nibe"
@@ -25,6 +27,37 @@ SLUT_SOC = 15.0
 BATTERI_VERKNINGSGRAD = 0.90
 RORLIG_NATAVGIFT_KR_PER_KWH = 0.455
 BATTERISLITAGE_KR_PER_KWH = 0.0
+
+
+def _normalisera_stockholmstid(tid):
+    if tid.tzinfo is None:
+        return tid.replace(tzinfo=STOCKHOLM_TZ)
+    return tid.astimezone(STOCKHOLM_TZ)
+
+
+def _kvartstart(kvart):
+    return _normalisera_stockholmstid(datetime.fromisoformat(kvart["time_start"]))
+
+
+def _nasta_kvartsstart(tid):
+    utc_tid = _normalisera_stockholmstid(tid).astimezone(timezone.utc)
+    foregaende_grans = utc_tid.replace(
+        minute=utc_tid.minute - utc_tid.minute % 15,
+        second=0,
+        microsecond=0,
+    )
+    return (foregaende_grans + timedelta(minutes=15)).astimezone(STOCKHOLM_TZ)
+
+
+def _lagg_till_minuter(tid, minuter):
+    return (
+        tid.astimezone(timezone.utc) + timedelta(minutes=minuter)
+    ).astimezone(STOCKHOLM_TZ)
+
+
+def _lagg_till_kvart(tid):
+    return _lagg_till_minuter(tid, 15)
+
 
 @dataclass(frozen=True)
 class GeneratorConfig:
@@ -223,7 +256,7 @@ def hamta_priser_for_datum(datum):
 
 
 def hamta_tillganglig_prisdata(datum=None):
-    datum = datum or datetime.now().date()
+    datum = datum or datetime.now(STOCKHOLM_TZ).date()
     imorgon = datum + timedelta(days=1)
     pris_data = (hamta_priser_for_datum(datum) or []) + (
         hamta_priser_for_datum(imorgon) or []
@@ -513,7 +546,7 @@ def berakna_prognos(
     logga=True,
 ):
     """Beräknar kalenderåtgärder och SOC-prognos utan att skriva till HA."""
-    nu = nu or datetime.now()
+    nu = _normalisera_stockholmstid(nu or datetime.now(STOCKHOLM_TZ))
     if aktuell_soc is None:
         aktuell_soc = hamta_batteri_soc(config)
     if dygnsmedel_nibe_kw is None:
@@ -535,27 +568,32 @@ def berakna_prognos(
     max_anvandbar_energi = (
         ANVANDBAR_ENERGIRANG_KWH - _soc_till_total_energi(config.min_soc)
     )
-    start = planering_start or (
-        nu.replace(
-            minute=(nu.minute // 15) * 15,
-            second=0,
-            microsecond=0,
-        )
-        + timedelta(minutes=15)
+    start = (
+        _nasta_kvartsstart(nu)
+        if planering_start is None
+        else _normalisera_stockholmstid(planering_start)
     )
-    start = start.replace(tzinfo=None)
     slut = (
         None
         if config.alla_tillgangliga_kvartar
-        else start + timedelta(minutes=15 * config.antal_kvartar_i_kalender)
+        else _lagg_till_minuter(
+            start,
+            15 * config.antal_kvartar_i_kalender,
+        )
     )
+    start_utc = start.astimezone(timezone.utc)
+    slut_utc = slut.astimezone(timezone.utc) if slut is not None else None
 
     planerade_kvartar = []
     for kvart in pris_data:
-        kvart_start = datetime.fromisoformat(kvart["time_start"]).replace(tzinfo=None)
-        if start <= kvart_start and (slut is None or kvart_start < slut):
+        kvart_start_utc = _kvartstart(kvart).astimezone(timezone.utc)
+        if start_utc <= kvart_start_utc and (
+            slut_utc is None or kvart_start_utc < slut_utc
+        ):
             planerade_kvartar.append(kvart)
-    planerade_kvartar.sort(key=lambda kvart: kvart["time_start"])
+    planerade_kvartar.sort(
+        key=lambda kvart: _kvartstart(kvart).astimezone(timezone.utc)
+    )
 
     if not planerade_kvartar:
         raise RuntimeError("Inga pris-kvartar finns i planeringsfönstret.")
@@ -569,11 +607,7 @@ def berakna_prognos(
             "Inga kalenderhändelser har ändrats."
         )
     if slut is None:
-        slut = (
-            datetime.fromisoformat(planerade_kvartar[-1]["time_start"])
-            .replace(tzinfo=None)
-            + timedelta(minutes=15)
-        )
+        slut = _lagg_till_kvart(_kvartstart(planerade_kvartar[-1]))
 
     if logga:
         print(
@@ -616,7 +650,7 @@ def berakna_prognos(
     total_cost = 0.0
     normal_last_kwh = normal_last_kw * 0.25
     for index, kvart in enumerate(planerade_kvartar):
-        kvart_start = datetime.fromisoformat(kvart["time_start"])
+        kvart_start = _kvartstart(kvart)
         pris = float(kvart["SEK_per_kWh"])
         charge_kwh = max(0.0, float(charge[index]))
         discharge_kwh = max(0.0, float(discharge[index]))
@@ -681,7 +715,7 @@ def berakna_prognos(
                 "summary": summary,
                 "description": description,
                 "start": kvart_start,
-                "end": kvart_start + timedelta(minutes=15),
+                "end": _lagg_till_kvart(kvart_start),
                 "estimated_cost": kvartkostnad,
                 "estimated_soc": estimated_soc,
             }
@@ -717,8 +751,8 @@ def optimera_och_skriv_till_ha(config=None):
             "entity_id": config.calendar_id,
             "summary": kvart["summary"],
             "description": json.dumps(kvart["description"], indent=2),
-            "start_date_time": kvart["start"].strftime("%Y-%m-%d %H:%M:%S"),
-            "end_date_time": kvart["end"].strftime("%Y-%m-%d %H:%M:%S"),
+            "start_date_time": kvart["start"].isoformat(),
+            "end_date_time": kvart["end"].isoformat(),
         }
 
         if config.dry_run:

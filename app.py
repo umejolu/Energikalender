@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 import requests
 
 from main import (
+    STOCKHOLM_TZ,
     berakna_prognos,
     config_fran_miljo,
     hamta_tillganglig_prisdata,
@@ -187,7 +188,7 @@ def chart_page():
 @app.get("/api/events", dependencies=[Depends(require_api_key)])
 def get_upcoming_events():
     config = config_fran_miljo()
-    start = datetime.now().astimezone()
+    start = datetime.now(STOCKHOLM_TZ)
     end = start + timedelta(days=30)
     try:
         response = requests.get(
@@ -246,7 +247,7 @@ def get_chart_data():
         prognosis = berakna_prognos(
             config,
             hamta_tillganglig_prisdata(),
-            planering_start=datetime.now().astimezone(),
+            planering_start=datetime.now(STOCKHOLM_TZ),
             logga=False,
         )
     except (RuntimeError, ValueError) as error:

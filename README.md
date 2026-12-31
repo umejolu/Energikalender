@@ -16,6 +16,8 @@ fördelas symmetriskt på laddning och urladdning. Nätavgift läggs på importe
 energi; slitagekostnaden appliceras på urladdad batterienergi. Fasta avgifter
 ingår inte. Standardvärdet för rörlig nätavgift är 0,455 kr/kWh. Kalenderns
 första händelse planeras vid nästa kvartgräns efter att genereringen startar.
+Appen använder alltid tidszonen `Europe/Stockholm` för prisdata, planering och
+kalenderhändelser, oberoende av TrueNAS-systemets tidszon.
 
 Minsta SOC begränsas till 10–95 %, eftersom generatorns batterimodell använder
 10 % som lägsta modellerade laddnivå. Generatorn planerar batteridrift bara när
