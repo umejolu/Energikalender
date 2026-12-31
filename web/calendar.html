@@ -5,15 +5,30 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Kommande bokningar - Energikalender</title>
   <style>
-    :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+    :root {
+      color-scheme: dark;
+      font: 16px system-ui, sans-serif;
+      color: #e2e8f0;
+      background: #0b1220;
+    }
     body { max-width: 1000px; margin: 3rem auto; padding: 0 1.25rem; }
     nav { display: flex; gap: 1rem; margin: 1rem 0; }
-    button { padding: .65rem 1rem; cursor: pointer; }
+    a { color: #93c5fd; }
+    button {
+      padding: .65rem 1rem;
+      border: 0;
+      border-radius: 8px;
+      color: #f8fafc;
+      background: #2563eb;
+      font: inherit;
+      cursor: pointer;
+    }
+    button:hover { background: #1d4ed8; }
     table { width: 100%; border-collapse: collapse; margin-top: 1rem; }
-    th, td { padding: .7rem; border-bottom: 1px solid #8885; text-align: left; }
+    th, td { padding: .7rem; border-bottom: 1px solid #334155; text-align: left; }
     th { white-space: nowrap; }
-    .muted { color: #888; }
-    .error { color: #c33; }
+    .muted { color: #94a3b8; }
+    .error { color: #fca5a5; }
     @media (max-width: 600px) {
       th, td { padding: .5rem .3rem; font-size: .9rem; }
     }

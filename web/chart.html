@@ -6,38 +6,41 @@
   <title>Pris och SOC - Energikalender</title>
   <style>
     :root {
-      color-scheme: light;
+      color-scheme: dark;
       font: 16px system-ui, sans-serif;
-      color: #17243a;
-      background: #f2f6fb;
+      color: #e2e8f0;
+      background: #0b1220;
     }
     body { max-width: 1160px; margin: 2.5rem auto; padding: 0 1.25rem; }
     nav { display: flex; gap: 1.2rem; margin: 1rem 0 1.5rem; }
-    a { color: #315e9e; }
+    a { color: #93c5fd; }
     .card {
       padding: 1.5rem;
-      border: 1px solid #dfe7f1;
+      border: 1px solid #263449;
       border-radius: 18px;
-      background: white;
-      box-shadow: 0 12px 35px #233c5910;
+      background: #111c2e;
+      box-shadow: 0 12px 35px #0005;
     }
     .heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 1rem; }
     h1 { margin: 0; font-size: clamp(1.6rem, 4vw, 2.3rem); }
-    h2 { margin: .35rem 0 1.3rem; font-size: 1rem; font-weight: 400; color: #64748b; }
+    h2 { margin: .35rem 0 1.3rem; font-size: 1rem; font-weight: 400; color: #94a3b8; }
     button {
       border: 0;
       border-radius: 9px;
       padding: .7rem 1rem;
-      color: white;
-      background: #315e9e;
+      color: #f8fafc;
+      background: #2563eb;
       font: inherit;
       cursor: pointer;
     }
-    button:hover { background: #244b81; }
-    .legend { display: flex; gap: 1.5rem; align-items: center; flex-wrap: wrap; margin: .5rem 0 1rem; color: #475569; }
+    button:hover { background: #1d4ed8; }
+    .legend { display: flex; gap: 1.25rem; align-items: center; flex-wrap: wrap; margin: .5rem 0 1rem; color: #cbd5e1; }
     .legend span { display: inline-flex; gap: .5rem; align-items: center; }
-    .swatch { display: inline-block; width: 18px; height: 4px; border-radius: 5px; background: #4386d7; }
-    .swatch.soc { background: #15a88a; }
+    .legend-note { color: #94a3b8; }
+    .swatch { display: inline-block; width: 18px; height: 10px; border-radius: 3px; background: #f97316; }
+    .swatch.charge { background: #facc15; }
+    .swatch.battery { background: #22c55e; }
+    .swatch.soc { height: 3px; background: #38bdf8; }
     .chart-wrap { position: relative; }
     canvas {
       display: block;
@@ -54,21 +57,22 @@
       width: max-content;
       max-width: 210px;
       padding: .65rem .8rem;
-      border: 1px solid #ffffff30;
+      border: 1px solid #475569;
       border-radius: 10px;
-      color: white;
-      background: #17243aee;
-      box-shadow: 0 5px 18px #17243a35;
+      color: #f8fafc;
+      background: #0b1220f2;
+      box-shadow: 0 5px 18px #0008;
       font-size: .85rem;
       pointer-events: none;
     }
     .chart-tooltip[hidden] { display: none; }
-    .tooltip-time { color: #d7e6fb; font-weight: 600; }
+    .tooltip-time { color: #e2e8f0; font-weight: 600; }
+    .tooltip-action { font-weight: 700; }
     .tooltip-values { display: flex; gap: .75rem; white-space: nowrap; }
-    .tooltip-price { color: #91c2ff; }
-    .tooltip-soc { color: #71e1c4; }
-    #message { min-height: 1.5rem; color: #64748b; }
-    .error { color: #b42318 !important; }
+    .tooltip-price { color: #93c5fd; }
+    .tooltip-soc { color: #7dd3fc; }
+    #message { min-height: 1.5rem; color: #94a3b8; }
+    .error { color: #fca5a5 !important; }
     @media (max-width: 640px) {
       body { margin: 1.25rem auto; padding: 0 .75rem; }
       .card { padding: 1rem .5rem; }
@@ -93,7 +97,10 @@
       <button id="refresh" type="button">Uppdatera</button>
     </div>
     <div class="legend">
-      <span><i class="swatch"></i> Elpris (kr/kWh)</span>
+      <span class="legend-note">Stapelhöjd: elpris (kr/kWh)</span>
+      <span><i class="swatch save"></i> SPARA BATTERI</span>
+      <span><i class="swatch charge"></i> LADDA</span>
+      <span><i class="swatch battery"></i> BATTERIDRIFT</span>
       <span><i class="swatch soc"></i> Beräknad SOC (%)</span>
     </div>
     <p id="message" role="status">Ange API-nyckeln på inställningssidan först.</p>
@@ -101,10 +108,11 @@
       <canvas
         id="chart"
         tabindex="0"
-        aria-label="Diagram över elpris och beräknad batteriladdning. Peka, tryck eller använd piltangenterna för detaljer."
+        aria-label="Diagram över elpris, åtgärd och beräknad batteriladdning. Stapelfärgen visar om batteriet sparas, laddas eller används."
         aria-describedby="chart-help"></canvas>
       <div id="chart-tooltip" class="chart-tooltip" role="status" aria-live="polite" hidden>
         <span id="tooltip-time" class="tooltip-time"></span>
+        <span id="tooltip-action" class="tooltip-action"></span>
         <span class="tooltip-values">
           <span class="tooltip-price">Pris <strong id="tooltip-price"></strong></span>
           <span class="tooltip-soc">SOC <strong id="tooltip-soc"></strong></span>
@@ -125,6 +133,14 @@
     });
     let points = [];
     let selectedIndex = -1;
+    const actions = {
+      save: { label: "SPARA BATTERI", highlight: "#fdba74", color: "#f97316" },
+      charge: { label: "LADDA", highlight: "#fef08a", color: "#facc15" },
+      battery: { label: "BATTERIDRIFT", highlight: "#86efac", color: "#22c55e" }
+    };
+    const unknownAction = {
+      label: "OKÄND ÅTGÄRD", highlight: "#cbd5e1", color: "#64748b"
+    };
 
     function drawChart() {
       if (!points.length) return;
@@ -162,12 +178,12 @@
         const priceValue = minPrice + ratio * (maxPrice - minPrice);
         const socValue = ratio * 100;
         context.beginPath();
-        context.strokeStyle = "#e8edf4";
+        context.strokeStyle = "#334155";
         context.lineWidth = 1;
         context.moveTo(plot.left, y);
         context.lineTo(plot.right, y);
         context.stroke();
-        context.fillStyle = "#64748b";
+        context.fillStyle = "#94a3b8";
         context.textAlign = "right";
         context.fillText(numberFormat.format(priceValue), plot.left - 10, y);
         context.textAlign = "left";
@@ -179,9 +195,10 @@
         const pointY = priceY(point.price);
         const barTop = Math.min(pointY, zeroY);
         const barBottom = Math.max(pointY, zeroY);
+        const action = actions[point.action] || unknownAction;
         const gradient = context.createLinearGradient(0, barTop, 0, barBottom);
-        gradient.addColorStop(0, "#68a7f2");
-        gradient.addColorStop(1, "#dcecff");
+        gradient.addColorStop(0, action.highlight);
+        gradient.addColorStop(1, action.color);
         context.fillStyle = gradient;
         context.beginPath();
         context.roundRect(
@@ -195,7 +212,7 @@
       });
 
       context.beginPath();
-      context.strokeStyle = "#15a88a";
+      context.strokeStyle = "#38bdf8";
       context.lineWidth = 3;
       context.lineJoin = "round";
       context.lineCap = "round";
@@ -208,7 +225,7 @@
       context.stroke();
       points.forEach((point, index) => {
         context.beginPath();
-        context.fillStyle = "#15a88a";
+        context.fillStyle = "#38bdf8";
         context.arc(x(index), socY(point.estimated_soc), 2.5, 0, Math.PI * 2);
         context.fill();
       });
@@ -227,7 +244,7 @@
         context.setLineDash([]);
         context.beginPath();
         context.fillStyle = "#ffffff";
-        context.strokeStyle = "#087f69";
+        context.strokeStyle = "#7dd3fc";
         context.lineWidth = 3;
         context.arc(selectedX, selectedSocY, 6, 0, Math.PI * 2);
         context.fill();
@@ -235,7 +252,7 @@
       }
 
       const labelCount = Math.min(6, points.length);
-      context.fillStyle = "#64748b";
+      context.fillStyle = "#94a3b8";
       context.textAlign = "center";
       context.textBaseline = "top";
       for (let tick = 0; tick < labelCount; tick++) {
@@ -258,6 +275,10 @@
         `${numberFormat.format(point.price)} kr/kWh`;
       document.querySelector("#tooltip-soc").textContent =
         `${numberFormat.format(point.estimated_soc)} %`;
+      const action = actions[point.action] || unknownAction;
+      const actionLabel = document.querySelector("#tooltip-action");
+      actionLabel.textContent = action.label;
+      actionLabel.style.color = action.color;
       document.querySelector("#chart-tooltip").hidden = false;
       drawChart();
     }
