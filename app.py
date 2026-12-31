@@ -32,7 +32,7 @@ DEFAULT_SETTINGS = {
     "baslast_kw": float(os.getenv("BASLAST_KW", "0.5")),
     "batteri_verkningsgrad": float(os.getenv("BATTERI_VERKNINGSGRAD", "0.90")),
     "rorlig_natavgift_kr_per_kwh": float(
-        os.getenv("RORLIG_NATAVGIFT_KR_PER_KWH", "0.10")
+        os.getenv("RORLIG_NATAVGIFT_KR_PER_KWH", "0.455")
     ),
     "batterislitage_kr_per_kwh": float(os.getenv("BATTERISLITAGE_KR_PER_KWH", "0")),
     "alla_tillgangliga_kvartar": False,
@@ -60,7 +60,7 @@ class SettingsUpdate(BaseModel):
     min_soc: float = Field(default=10, ge=10, le=95)
     baslast_kw: float = Field(default=0.5, ge=0, le=20)
     batteri_verkningsgrad: float = Field(default=0.90, gt=0, le=1)
-    rorlig_natavgift_kr_per_kwh: float = Field(default=0.10, ge=0, le=10)
+    rorlig_natavgift_kr_per_kwh: float = Field(default=0.455, ge=0, le=10)
     batterislitage_kr_per_kwh: float = Field(default=0, ge=0, le=100)
     alla_tillgangliga_kvartar: bool = False
 

@@ -11,6 +11,42 @@ import main
 
 
 class SocReserveTests(unittest.TestCase):
+    def test_default_planning_start_is_next_quarter_boundary(self):
+        prices = [
+            {
+                "time_start": f"2026-12-31T{time}:00",
+                "SEK_per_kWh": 1.0,
+            }
+            for time in ("17:45", "18:00", "18:15")
+        ]
+        config = main.GeneratorConfig(
+            ha_url="http://home-assistant",
+            ha_token="token",
+            calendar_id="calendar.energy",
+            alla_tillgangliga_kvartar=True,
+            slut_soc=10,
+            baslast_kw=0,
+        )
+
+        for current_time, expected_time in (
+            ("17:40", "17:45"),
+            ("17:45", "18:00"),
+        ):
+            with self.subTest(current_time=current_time):
+                prognosis = main.berakna_prognos(
+                    config,
+                    prices,
+                    nu=datetime.fromisoformat(f"2026-12-31T{current_time}:00"),
+                    aktuell_soc=10,
+                    dygnsmedel_nibe_kw=0,
+                    logga=False,
+                )
+
+                self.assertEqual(
+                    prognosis["start"],
+                    datetime.fromisoformat(f"2026-12-31T{expected_time}:00"),
+                )
+
     def test_base_load_changes_charge_power_calculation(self):
         low_baseload = main.energibehov_och_laddkvartar(10, 1, 40, baslast_kw=0.5)
         high_baseload = main.energibehov_och_laddkvartar(10, 1, 40, baslast_kw=1.5)

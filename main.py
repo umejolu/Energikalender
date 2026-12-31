@@ -23,7 +23,7 @@ LADD_EFFEKT_KW = 12.0
 BASLAST_KW = 0.5
 SLUT_SOC = 15.0
 BATTERI_VERKNINGSGRAD = 0.90
-RORLIG_NATAVGIFT_KR_PER_KWH = 0.10
+RORLIG_NATAVGIFT_KR_PER_KWH = 0.455
 BATTERISLITAGE_KR_PER_KWH = 0.0
 
 @dataclass(frozen=True)
@@ -535,7 +535,14 @@ def berakna_prognos(
     max_anvandbar_energi = (
         ANVANDBAR_ENERGIRANG_KWH - _soc_till_total_energi(config.min_soc)
     )
-    start = planering_start or nu + timedelta(minutes=30)
+    start = planering_start or (
+        nu.replace(
+            minute=(nu.minute // 15) * 15,
+            second=0,
+            microsecond=0,
+        )
+        + timedelta(minutes=15)
+    )
     start = start.replace(tzinfo=None)
     slut = (
         None
